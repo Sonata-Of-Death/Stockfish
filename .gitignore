@@ -1,5 +1,11 @@
 # Files from build
+build/
+build-cpu/
 **/*.o
+**/*.obj
+**/*.pdb
+**/*.lib
+**/*.exp
 **/*.s
 src/**/.*.o.cmd
 src/**/.*.o.cmd.tmp
