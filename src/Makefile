@@ -134,6 +134,7 @@ SOURCE_DIRS = syzygy nnue nnue/features
 # lasx = yes/no       --- -mlasx             --- Use Loongson Advanced SIMD eXtension
 # relaxedsimd = y/n   --- -mrelaxed-simd     --- Use WebAssembly relaxed SIMD extension
 # syzygy = yes/no     --- -DNO_TABLEBASES    --- Support Syzygy tablebase probing
+# cuda = yes/no       --- -DUSE_CUDA         --- Enable NVIDIA CUDA GPU support
 #
 # Note that Makefile is space sensitive, so when adding new architectures
 # or modifying existing flags, you have to make sure there are no extra spaces
@@ -200,6 +201,7 @@ lsx = no
 lasx = no
 relaxedsimd = no
 syzygy = yes
+cuda = no
 STRIP = strip
 
 ifneq ($(shell which clang-format-20 2> /dev/null),)
@@ -901,6 +903,18 @@ ifeq ($(syzygy),no)
 	CXXFLAGS += -DNO_TABLEBASES
 endif
 
+### NVIDIA CUDA GPU support
+ifeq ($(cuda),yes)
+	SRCS += gpu/gpu_evaluator.cpp
+	OBJS += cuda_nnue.o
+	SOURCE_DIRS += gpu
+	CXXFLAGS += -DUSE_CUDA
+	LDFLAGS += -lcudart
+	NVCC ?= nvcc
+	CUDA_ARCH ?= 120
+	NVCCFLAGS += -std=c++17 -O3 -DUSE_CUDA -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH)
+endif
+
 ### 3.8.1 Try to include git info for versioning
 GIT_SHA       := $(shell git rev-parse HEAD 2>/dev/null | cut -c 1-8 || true)
 GIT_DATE      := $(shell git show -s --date=format:%Y%m%d --format=%cd HEAD 2>/dev/null || true)
@@ -1196,7 +1210,7 @@ objclean:
 	@rm -f stockfish stockfish.exe \
 	  $(foreach ext,cmd cmd.tmp,$(addsuffix .$(ext),.stockfish .stockfish.exe .stockfish.js)) \
 	  $(foreach ext,cmd cmd.tmp,$(addprefix $(TEMP_DIR)/.,$(addsuffix .$(ext),$(OBJS) stockfish stockfish.exe stockfish.js))) \
-	  $(foreach dir,. syzygy nnue nnue/features,$(addprefix $(dir)/,*.o .*.o.cmd .*.o.cmd.tmp))
+	  $(foreach dir,. syzygy nnue nnue/features gpu,$(addprefix $(dir)/,*.o .*.o.cmd .*.o.cmd.tmp))
 
 # clean auxiliary profiling files
 profileclean:
@@ -1260,6 +1274,7 @@ config-sanity: net
 	echo "lsx: '$(lsx)'" && \
 	echo "lasx: '$(lasx)'" && \
 	echo "syzygy: '$(syzygy)'" && \
+	echo "cuda: '$(cuda)'" && \
 	echo "target_windows: '$(target_windows)'" && \
 	echo "" && \
 	echo "Flags:" && \
@@ -1296,6 +1311,7 @@ config-sanity: net
 	(test "$(lsx)" = "yes" || test "$(lsx)" = "no") && \
 	(test "$(lasx)" = "yes" || test "$(lasx)" = "no") && \
 	(test "$(syzygy)" = "yes" || test "$(syzygy)" = "no") && \
+	(test "$(cuda)" = "yes" || test "$(cuda)" = "no") && \
 	(test "$(comp)" = "gcc" || test "$(comp)" = "icx" || test "$(comp)" = "mingw" || \
 	 test "$(comp)" = "clang" || test "$(comp)" = "armv7a-linux-androideabi16-clang" || \
 	 test "$(comp)" = "aarch64-linux-android21-clang")
@@ -1414,6 +1430,12 @@ else
   compile_with_deps = $(call compile_cmd,-MMD -MP -MF "$(call cmd_file,$@).tmp" -MQ "$@")
 %.o: $$(source_file) $$(call check_force,$$(call cmd_record,$$(compile_with_deps),$$(compile_date)))
 	@$(call build_and_record,$(compile_with_deps),$(compile_date),$(source_file))
+endif
+
+ifeq ($(cuda),yes)
+cuda_compile_cmd = $(strip $(NVCC) $(NVCCFLAGS)) -c -o $@ $<
+cuda_nnue.o: gpu/cuda_nnue.cu $$(call check_force,$$(call cmd_record,$$(cuda_compile_cmd)))
+	@$(call build_and_record,$(cuda_compile_cmd))
 endif
 
 ifeq ($(UNIVERSAL_BUILD),false)
