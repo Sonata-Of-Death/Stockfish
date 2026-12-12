@@ -42,6 +42,7 @@ namespace Stockfish::Eval::NNUE {
 
 class AccumulatorStack;
 struct AccumulatorCaches;
+struct RawNetworkWeights;
 
 // The network must be a trivial type, i.e. the memory must be in-line.
 // This is required to allow sharing the network via shared memory, as
@@ -67,6 +68,10 @@ class Network {
     Value evaluate(const Position&    pos,
                    AccumulatorStack&  accumulatorStack,
                    AccumulatorCaches& cache) const;
+
+    bool export_raw_weights(RawNetworkWeights& out) const;
+
+    int layer_stack_bucket(const Position& pos) const;
 
 
     void verify(const std::function<void(std::string_view)>& f,

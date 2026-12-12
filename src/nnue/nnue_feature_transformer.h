@@ -22,6 +22,8 @@
 #define NNUE_FEATURE_TRANSFORMER_H_INCLUDED
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iosfwd>
@@ -38,20 +40,16 @@ namespace Stockfish::Eval::NNUE {
 
 // Divide a byte region of size TotalSize to chunks of size
 // BlockSize, and permute the blocks by a given order
-template<usize BlockSize, typename T, usize N, usize OrderSize>
-void permute(std::array<T, N>& data, const std::array<usize, OrderSize>& order) {
-    constexpr usize TotalSize = N * sizeof(T);
-
-    static_assert(TotalSize % (BlockSize * OrderSize) == 0,
-                  "ChunkSize * OrderSize must perfectly divide TotalSize");
-
+template<usize BlockSize, typename T, usize OrderSize>
+void permute_buffer(T* data, usize count, const std::array<usize, OrderSize>& order) {
+    const usize     totalSize        = count * sizeof(T);
     constexpr usize ProcessChunkSize = BlockSize * OrderSize;
+    assert(totalSize % ProcessChunkSize == 0);
 
     std::array<std::byte, ProcessChunkSize> buffer{};
+    std::byte* const                        bytes = reinterpret_cast<std::byte*>(data);
 
-    std::byte* const bytes = reinterpret_cast<std::byte*>(data.data());
-
-    for (usize i = 0; i < TotalSize; i += ProcessChunkSize)
+    for (usize i = 0; i < totalSize; i += ProcessChunkSize)
     {
         std::byte* const values = &bytes[i];
 
@@ -65,6 +63,24 @@ void permute(std::array<T, N>& data, const std::array<usize, OrderSize>& order) 
 
         std::copy(std::begin(buffer), std::end(buffer), values);
     }
+}
+
+template<usize BlockSize, typename T, usize N, usize OrderSize>
+void permute(std::array<T, N>& data, const std::array<usize, OrderSize>& order) {
+    constexpr usize TotalSize = N * sizeof(T);
+
+    static_assert(TotalSize % (BlockSize * OrderSize) == 0,
+                  "ChunkSize * OrderSize must perfectly divide TotalSize");
+
+    permute_buffer<BlockSize>(data.data(), N, order);
+}
+
+template<usize OrderSize>
+constexpr std::array<usize, OrderSize> invert_order(const std::array<usize, OrderSize>& order) {
+    std::array<usize, OrderSize> inv{};
+    for (usize i = 0; i < OrderSize; ++i)
+        inv[order[i]] = i;
+    return inv;
 }
 
 // Input feature converter
@@ -164,6 +180,28 @@ class FeatureTransformer {
             permute<8>(threatAndPpWeights, WideningPairOrder);
         }
 #endif
+    }
+
+    void export_raw_weights(BiasType*         outBiases,
+                            WeightType*       outPsqWeights,
+                            ThreatWeightType* outThreatAndPpWeights) const {
+        std::copy(biases.begin(), biases.end(), outBiases);
+        permute_buffer<16>(outBiases, biases.size(), invert_order(PackusEpi16Order));
+
+        std::copy(weights.begin(), weights.end(), outPsqWeights);
+        std::copy(threatAndPpWeights.begin(), threatAndPpWeights.end(), outThreatAndPpWeights);
+
+#if defined(USE_PAIRED_WIDENING_ADD)
+        if constexpr (sizeof(SIMD::vec_t) > 16)
+        {
+            const auto invWidening = invert_order(WideningPairOrder);
+            permute_buffer<8>(outPsqWeights, weights.size(), invWidening);
+            permute_buffer<8>(outThreatAndPpWeights, threatAndPpWeights.size(), invWidening);
+        }
+#endif
+        const auto invPackus = invert_order(PackusEpi16Order);
+        permute_buffer<8>(outPsqWeights, weights.size(), invPackus);
+        permute_buffer<8>(outThreatAndPpWeights, threatAndPpWeights.size(), invPackus);
     }
 
     ThreatWeightType* threatWeightData() { return threatAndPpWeights.data(); }

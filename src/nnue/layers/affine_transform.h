@@ -21,6 +21,7 @@
 #ifndef NNUE_LAYERS_AFFINE_TRANSFORM_H_INCLUDED
 #define NNUE_LAYERS_AFFINE_TRANSFORM_H_INCLUDED
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 
@@ -183,6 +184,12 @@ class AffineTransform {
             weights[get_weight_index(i)] = read_little_endian<WeightType>(stream);
 
         return !stream.fail();
+    }
+
+    void export_raw_weights(OutputType* outBiases, i8* outWeights) const {
+        std::copy_n(biases, OutputDimensions, outBiases);
+        for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
+            outWeights[i] = weights[get_weight_index(i)];
     }
 
     usize get_content_hash() const {
