@@ -86,6 +86,17 @@ struct NetworkArchitecture {
             && fc_2.read_parameters(stream);
     }
 
+    void export_raw_weights(i32* fc0Biases,
+                            i8*  fc0Weights,
+                            i32* fc1Biases,
+                            i8*  fc1Weights,
+                            i32* fc2Biases,
+                            i8*  fc2Weights) const {
+        fc_0.export_raw_weights(fc0Biases, fc0Weights);
+        fc_1.export_raw_weights(fc1Biases, fc1Weights);
+        fc_2.export_raw_weights(fc2Biases, fc2Weights);
+    }
+
     i32 propagate(const TransformedFeatureType* transformedFeatures,
                   const NNZInfo<L1>&            nnzInfo) const {
         struct alignas(CacheLineSize) Buffer {

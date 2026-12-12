@@ -102,6 +102,12 @@ class AffineTransformSparseInput {
         return !stream.fail();
     }
 
+    void export_raw_weights(OutputType* outBiases, i8* outWeights) const {
+        std::copy_n(biases, OutputDimensions, outBiases);
+        for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
+            outWeights[i] = weights[get_weight_index(i)];
+    }
+
     usize get_content_hash() const {
         usize h = 0;
         hash_combine(h, get_raw_data_hash(biases));

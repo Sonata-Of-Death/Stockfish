@@ -38,6 +38,7 @@
 #include "nnue_architecture.h"
 #include "nnue_common.h"
 #include "nnue_misc.h"
+#include "nnue_raw_weights.h"
 #include "nnz_helper.h"
 
 // Macro to embed the default efficiently updatable neural network (NNUE) file
@@ -63,6 +64,8 @@ const unsigned int  gEmbeddedNNUESize    = 1;
 
 
 namespace Stockfish::Eval::NNUE {
+
+static_assert(std::is_trivially_copyable_v<Network>, "Network must remain trivially copyable");
 
 namespace fs = std::filesystem;
 
@@ -137,6 +140,35 @@ int Network::layer_stack(const Position& pos) const {
     const bool many = std::max(officers(WHITE), officers(BLACK)) >= 2;
 
     return layerStackIndex[((band * 4 + queens) * 3 + layout) * 2 + many];
+}
+
+int Network::layer_stack_bucket(const Position& pos) const { return layer_stack(pos); }
+
+bool Network::export_raw_weights(RawNetworkWeights& out) const {
+    if (!initialized || storedLayerStacks == 0 || storedLayerStacks > LayerStacks)
+        return false;
+
+    out.ftBiases.resize(RawNetworkWeights::FtDimensions);
+    out.psqWeights.resize(usize(RawNetworkWeights::PsqDimensions)
+                          * RawNetworkWeights::FtDimensions);
+    out.threatAndPpWeights.resize(usize(RawNetworkWeights::ThreatAndPpDimensions)
+                                  * RawNetworkWeights::FtDimensions);
+
+    featureTransformer.export_raw_weights(out.ftBiases.data(), out.psqWeights.data(),
+                                          out.threatAndPpWeights.data());
+
+    std::copy(std::begin(layerStackIndex), std::end(layerStackIndex), out.layerStackIndex.begin());
+    out.storedLayerStacks = storedLayerStacks;
+    out.layerStacks.resize(storedLayerStacks);
+
+    for (IndexType i = 0; i < storedLayerStacks; ++i)
+    {
+        auto& s = out.layerStacks[i];
+        network[i].export_raw_weights(s.fc0Biases.data(), s.fc0Weights.data(), s.fc1Biases.data(),
+                                      s.fc1Weights.data(), s.fc2Biases.data(), s.fc2Weights.data());
+    }
+
+    return true;
 }
 
 Value Network::evaluate(const Position&    pos,
