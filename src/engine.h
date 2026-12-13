@@ -43,6 +43,10 @@
 #include "types.h"
 #include "ucioption.h"
 
+#ifdef USE_CUDA
+    #include "gpu/gpu_evaluator.h"
+#endif
+
 namespace Stockfish {
 
 constexpr int MaxHashMB = Is64Bit ? 33554432 : 2048;
@@ -62,7 +66,13 @@ class Engine {
     Engine& operator=(const Engine&) = delete;
     Engine& operator=(Engine&&)      = delete;
 
-    ~Engine() { wait_for_search_finished(); }
+    ~Engine() {
+        wait_for_search_finished();
+#ifdef USE_CUDA
+        if (gpuEvaluator)
+            gpuEvaluator->shutdown();
+#endif
+    }
 
     std::variant<u64, PositionSetError> perft(const std::string& fen, Depth depth, bool isChess960);
 
@@ -124,8 +134,11 @@ class Engine {
 
     Position pos;
 
-    OptionsMap                                        options;
-    ThreadPool                                        threads;
+    OptionsMap options;
+#ifdef USE_CUDA
+    std::unique_ptr<GPU::GpuEvaluator> gpuEvaluator;
+#endif
+    ThreadPool threads;
     TranspositionTable                                tt;
     Eval::NNUE::EvalFile                              networkFile;
     LazyNumaReplicatedSystemWide<Eval::NNUE::Network> network;

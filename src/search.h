@@ -41,6 +41,11 @@
 #include "timeman.h"
 #include "types.h"
 
+#ifdef USE_CUDA
+    #include "gpu/cuda_common.h"
+    #include "gpu/gpu_eval_cache.h"
+#endif
+
 namespace Stockfish {
 
 // Different node types, used as a template parameter
@@ -53,6 +58,12 @@ enum NodeType {
 class TranspositionTable;
 class ThreadPool;
 class OptionsMap;
+
+#ifdef USE_CUDA
+namespace GPU {
+class GpuEvaluator;
+}
+#endif
 
 namespace Eval::NNUE {
 class Network;
@@ -201,18 +212,31 @@ struct SharedState {
                 ThreadPool&                                              threadPool,
                 TranspositionTable&                                      transpositionTable,
                 std::map<NumaIndex, SharedHistories>&                    sharedHists,
-                const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& net) :
+                const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& net
+#ifdef USE_CUDA
+                ,
+                GPU::GpuEvaluator* gpuEval = nullptr
+#endif
+                ) :
         options(optionsMap),
         threads(threadPool),
         tt(transpositionTable),
         sharedHistories(sharedHists),
-        network(net) {}
+        network(net)
+#ifdef USE_CUDA
+        ,
+        gpuEvaluator(gpuEval)
+#endif
+    {}
 
     const OptionsMap&                                        options;
     ThreadPool&                                              threads;
     TranspositionTable&                                      tt;
     std::map<NumaIndex, SharedHistories>&                    sharedHistories;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+#ifdef USE_CUDA
+    GPU::GpuEvaluator* gpuEvaluator = nullptr;
+#endif
 };
 
 class Worker;
@@ -373,6 +397,10 @@ class Worker {
 
     Value evaluate(const Position&);
 
+#ifdef USE_CUDA
+    void prefetch_siblings_gpu(Position& pos);
+#endif
+
     LimitsType limits;
 
     usize              pvIdx, pvLast;
@@ -402,6 +430,12 @@ class Worker {
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;
+
+#ifdef USE_CUDA
+    GPU::GpuEvaluator*              gpuEvaluator = nullptr;
+    GPU::GpuEvalCache               gpuEvalCache;
+    std::vector<GPU::GpuDeltaChild> gpuDeltaChildren;
+#endif
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;
