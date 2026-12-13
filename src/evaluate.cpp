@@ -36,7 +36,7 @@
 namespace Stockfish {
 
 // Applies material and rule50 scaling to the raw NNUE eval
-static Value scale_evaluation(Value nnue, const Position& pos) {
+Value Eval::scale_evaluation(Value nnue, const Position& pos) {
     int v = nnue;
 
     // Scale the evaluation by total material
@@ -59,7 +59,7 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
 
     assert(!pos.checkers());
     Value nnue = network.evaluate(pos, accumulators, caches);
-    return scale_evaluation(nnue, pos);
+    return Eval::scale_evaluation(nnue, pos);
 }
 
 // Like evaluate(), but instead of returning a value, it returns
@@ -81,7 +81,7 @@ std::string Eval::trace(Position& pos, const Eval::NNUE::Network& network) {
     ss << std::showpoint << std::showpos << std::fixed << std::setprecision(2) << std::setw(15);
 
     Value nnue = network.evaluate(pos, *accumulators, *caches);
-    Value s_v  = scale_evaluation(nnue, pos);  // requires stm perspective
+    Value s_v  = Eval::scale_evaluation(nnue, pos);  // requires stm perspective
 
     ss << "NNUE evaluation          " << nnue << " (side to move, internal units)\n";
 

@@ -50,6 +50,10 @@
 #include "uci.h"
 #include "ucioption.h"
 
+#ifdef USE_CUDA
+    #include "gpu/gpu_evaluator.h"
+#endif
+
 namespace Stockfish {
 
 inline int lmr_divisor(int depth) {
@@ -187,7 +191,13 @@ Search::Worker::Worker(SharedState&                   sharedState,
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
-    refreshTable(network[token]) {
+    refreshTable(network[token])
+#ifdef USE_CUDA
+    ,
+    gpuEvaluator(sharedState.gpuEvaluator),
+    gpuDeltaChildren(64)
+#endif
+{
     clear();
 }
 
@@ -219,6 +229,10 @@ void Search::Worker::start_searching() {
         // Wait for "stop" or "ponderhit" in ponder and infinite mode (see below)
         while (!threads.stop && (main_manager()->ponder || limits.infinite))
         {}
+#ifdef USE_CUDA
+        if (gpuEvaluator)
+            gpuEvaluator->end_search();
+#endif
         main_manager()->updates.onBestmove(UCIEngine::move(Move::none()), "");
         return;
     }
@@ -241,6 +255,11 @@ void Search::Worker::start_searching() {
 
     // Wait until all threads have finished
     threads.wait_for_search_finished();
+
+#ifdef USE_CUDA
+    if (gpuEvaluator)
+        gpuEvaluator->end_search();
+#endif
 
     // When playing in 'nodes as time' mode, subtract the searched nodes from
     // the available ones before exiting.
@@ -763,6 +782,9 @@ void Search::Worker::clear() {
             h.fill(5);
 
     refreshTable.clear(network[numaAccessToken]);
+#ifdef USE_CUDA
+    gpuEvalCache.clear();
+#endif
 }
 
 
@@ -1171,6 +1193,12 @@ moves_loop:  // When in check, search starts here
     if ((ttData.bound & BOUND_LOWER) && ttData.depth >= depth - 4 && ttData.value >= probCutBeta
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
+
+#ifdef USE_CUDA
+    if (depth >= 3 && !ss->inCheck && gpuEvaluator && gpuEvaluator->is_hybrid_active()
+        && gpuEvaluator->mode() != GPU::GpuMode::Persistent)
+        prefetch_siblings_gpu(pos);
+#endif
 
     const PieceToHistory* contHist[] = {
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
@@ -1963,8 +1991,78 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 Value Search::Worker::evaluate(const Position& pos) {
+#ifdef USE_CUDA
+    if (gpuEvaluator && gpuEvaluator->is_available() && gpuEvaluator->is_enabled())
+    {
+        if (gpuEvaluator->mode() == GPU::GpuMode::Persistent)
+        {
+            Value rawNnue = VALUE_ZERO;
+            if (gpuEvaluator->evaluate_single_gpu(pos, network[numaAccessToken], rawNnue))
+                return Eval::scale_evaluation(rawNnue, pos);
+        }
+        else if (gpuEvaluator->is_hybrid_active())
+        {
+            Value rawNnue = VALUE_ZERO;
+            if (gpuEvalCache.probe(pos.key(), rawNnue))
+            {
+                gpuEvaluator->record_cache_hit();
+                return Eval::scale_evaluation(rawNnue, pos);
+            }
+            gpuEvaluator->record_cache_miss();
+        }
+    }
+#endif
     return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
 }
+
+#ifdef USE_CUDA
+void Search::Worker::prefetch_siblings_gpu(Position& pos) {
+    const auto& latestAcc = accumulatorStack.latest();
+    if (!latestAcc.computed[WHITE] || !latestAcc.computed[BLACK])
+        return;
+
+    const int maxBatch = std::min(64, gpuEvaluator->batch_size());
+    if (maxBatch < 8)
+        return;
+
+    std::array<Key, 64> childKeys{};
+    int                 count = 0;
+
+    for (const Move m : MoveList<ALL>(pos))
+    {
+        if (count >= maxBatch)
+            break;
+
+        const bool givesCheck = pos.gives_check(m);
+        if (givesCheck)
+            continue;
+
+        Dirties dirties{};
+        pos.do_move(m, givesCheck, dirties, nullptr);
+
+        Value cached = VALUE_ZERO;
+        if (!gpuEvalCache.probe(pos.key(), cached)
+            && GPU::GpuEvaluator::extract_delta_child(pos, dirties, network[numaAccessToken],
+                                                      gpuDeltaChildren[count]))
+        {
+            childKeys[count++] = pos.key();
+        }
+
+        pos.undo_move(m);
+    }
+
+    if (count < 8)
+        return;
+
+    std::array<Value, 64> outVals{};
+    if (gpuEvaluator->evaluate_delta_batch(latestAcc.accumulation, gpuDeltaChildren.data(), count,
+                                           outVals.data()))
+    {
+        for (int i = 0; i < count; ++i)
+            gpuEvalCache.store(childKeys[i], outVals[i]);
+    }
+}
+#endif
 
 namespace {
 

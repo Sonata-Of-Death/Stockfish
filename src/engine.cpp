@@ -58,6 +58,9 @@ constexpr NumaAutoPolicy DefaultNumaPolicy = BundledL3Policy{32};
 Engine::Engine(std::optional<std::filesystem::path> path) :
     binaryDirectory(path ? CommandLine::get_binary_directory(*path) : std::filesystem::path{}),
     numaContext(NumaConfig::from_system(DefaultNumaPolicy)),
+#ifdef USE_CUDA
+    gpuEvaluator(std::make_unique<GPU::GpuEvaluator>()),
+#endif
     threads(),
     networkFile{std::nullopt, ""},
     network(numaContext, get_default_network()) {
@@ -136,6 +139,54 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
           return std::nullopt;
       }));
 
+#ifdef USE_CUDA
+    std::string gpuInitErr;
+    const bool  gpuAvailable = gpuEvaluator->init(0, gpuInitErr)
+                            && gpuEvaluator->upload_network(*network, gpuInitErr);
+    if (!gpuAvailable)
+        gpuEvaluator->set_enabled(false);
+
+    const int maxDevice = std::max(0, gpuEvaluator->device_count() - 1);
+
+    options.add("UseGPU", Option(gpuAvailable, [this](const Option& o) {
+                    if (gpuEvaluator)
+                        gpuEvaluator->set_enabled(int(o) != 0);
+                    return std::nullopt;
+                }));
+
+    options.add("GPUDevice", Option(0, 0, maxDevice, [this](const Option& o) {
+                    if (!gpuEvaluator)
+                        return std::optional<std::string>{"GPU evaluator unavailable."};
+                    std::string err;
+                    if (!gpuEvaluator->set_device(int(o), err))
+                        return std::optional<std::string>{"GPUDevice error: " + err};
+                    if (!gpuEvaluator->upload_network(*network, err))
+                        return std::optional<std::string>{"GPU network upload error: " + err};
+                    return std::optional<std::string>{std::nullopt};
+                }));
+
+    options.add("GPUMode", Option("hybrid var persistent batch cpu", "hybrid", [this](const Option& o) {
+                            if (gpuEvaluator)
+                            {
+                                if (o == "persistent")
+                                    gpuEvaluator->set_mode(GPU::GpuMode::Persistent);
+                                else if (o == "batch")
+                                    gpuEvaluator->set_mode(GPU::GpuMode::Batch);
+                                else if (o == "cpu")
+                                    gpuEvaluator->set_mode(GPU::GpuMode::Cpu);
+                                else
+                                    gpuEvaluator->set_mode(GPU::GpuMode::Hybrid);
+                            }
+                            return std::nullopt;
+                        }));
+
+    options.add("GPUBatchSize", Option(256, 16, 4096, [this](const Option& o) {
+                    if (gpuEvaluator)
+                        gpuEvaluator->set_batch_size(int(o));
+                    return std::nullopt;
+                }));
+#endif
+
     threads.clear();
     threads.ensure_network_replicated();
     resize_threads();
@@ -151,6 +202,11 @@ Engine::perft(const std::string& fen, Depth depth, bool isChess960) {
 void Engine::go(Search::LimitsType& limits) {
     assert(limits.perft == 0);
     verify_network();
+
+#ifdef USE_CUDA
+    if (gpuEvaluator)
+        gpuEvaluator->begin_search();
+#endif
 
     threads.start_thinking(options, pos, limits);
 }
@@ -188,7 +244,13 @@ void Engine::set_on_verify_network(std::function<void(std::string_view)>&& f) {
     onVerifyNetwork = std::move(f);
 }
 
-void Engine::wait_for_search_finished() { threads.main_thread()->wait_for_search_finished(); }
+void Engine::wait_for_search_finished() {
+    threads.main_thread()->wait_for_search_finished();
+#ifdef USE_CUDA
+    if (gpuEvaluator)
+        gpuEvaluator->end_search();
+#endif
+}
 
 std::optional<PositionSetError> Engine::set_position(const std::string&              fen,
                                                      const std::vector<std::string>& moves) {
@@ -235,7 +297,13 @@ bool Engine::set_numa_config_from_option(const std::string& o) {
 
 void Engine::resize_threads() {
     threads.wait_for_search_finished();
-    threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
+    threads.set(numaContext.get_numa_config(),
+                {options, threads, tt, sharedHists, network
+#ifdef USE_CUDA
+                 ,
+                 gpuEvaluator.get()
+#endif
+                },
                 updateContext);
 
     // Reallocate the hash with the new threadpool size
@@ -291,6 +359,13 @@ void Engine::load_network(const std::filesystem::path& file) {
       [this, &file](NN::Network& network_) { network_.load(binaryDirectory, file, networkFile); });
     threads.clear();
     threads.ensure_network_replicated();
+#ifdef USE_CUDA
+    if (gpuEvaluator && gpuEvaluator->is_available())
+    {
+        std::string err;
+        gpuEvaluator->upload_network(*network, err);
+    }
+#endif
 }
 
 void Engine::save_network(const std::optional<std::filesystem::path>& file) {
