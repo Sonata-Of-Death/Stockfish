@@ -289,6 +289,9 @@ std::string compiler_info() {
     compiler += " LSX";
 #endif
     compiler += (HasPopCnt ? " POPCNT" : "");
+#if defined(USE_CUDA)
+    compiler += " CUDA";
+#endif
 
 #if !defined(NDEBUG)
     compiler += " DEBUG";

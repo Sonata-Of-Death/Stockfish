@@ -165,7 +165,8 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                     return std::optional<std::string>{std::nullopt};
                 }));
 
-    options.add("GPUMode", Option("hybrid var persistent batch cpu", "hybrid", [this](const Option& o) {
+    options.add("GPUMode", Option("hybrid var persistent var batch var cpu", "hybrid",
+                                  [this](const Option& o) {
                             if (gpuEvaluator)
                             {
                                 if (o == "persistent")
@@ -381,6 +382,27 @@ void Engine::trace_eval() const {
     verify_network();
 
     sync_cout << "\n" << Eval::trace(*p, *network) << sync_endl;
+}
+
+std::string Engine::gpu_info_string() const {
+#ifdef USE_CUDA
+    if (gpuEvaluator)
+        return gpuEvaluator->format_gpu_info();
+    return "GPU support: unavailable";
+#else
+    return "GPU support: disabled (built without CUDA)\n";
+#endif
+}
+
+std::string Engine::run_gpu_benchmark() const {
+#ifdef USE_CUDA
+    verify_network();
+    if (gpuEvaluator)
+        return gpuEvaluator->run_gpu_benchmark(*network);
+    return "GPU support: unavailable";
+#else
+    return "GPU support: disabled (built without CUDA)\n";
+#endif
 }
 
 const OptionsMap& Engine::get_options() const { return options; }

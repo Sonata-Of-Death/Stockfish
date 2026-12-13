@@ -157,6 +157,16 @@ void UCIEngine::loop() {
             engine.trace_eval();
         else if (token == "compiler")
             sync_cout << compiler_info() << sync_endl;
+        else if (token == "gpuinfo")
+        {
+            const std::string info = engine.gpu_info_string();
+            sync_cout << info << sync_endl;
+        }
+        else if (token == "gpubench")
+        {
+            const std::string benchReport = engine.run_gpu_benchmark();
+            sync_cout << benchReport << sync_endl;
+        }
         else if (token == "export_net")
         {
             std::optional<std::filesystem::path> file;

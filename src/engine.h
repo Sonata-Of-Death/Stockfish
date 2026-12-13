@@ -113,6 +113,9 @@ class Engine {
 
     void trace_eval() const;
 
+    std::string gpu_info_string() const;
+    std::string run_gpu_benchmark() const;
+
     const OptionsMap& get_options() const;
     OptionsMap&       get_options();
 
