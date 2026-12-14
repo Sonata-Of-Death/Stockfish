@@ -3,24 +3,47 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable
 
 
-STARTPOS = "startpos"
 KIWIPETE_FEN = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 10"
 CHESS960_FEN = "bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1"
 EXPECTED_GPUMODE = (
     "option name GPUMode type combo default hybrid "
     "var hybrid var persistent var batch var cpu"
 )
+EXPECTED_FALLBACK_GPUMODE = (
+    "option name GPUMode type combo default cpu "
+    "var hybrid var persistent var batch var cpu"
+)
+EXPECTED_BENCH_NODES = 1539078
+NO_GPU_ENV = {"CUDA_VISIBLE_DEVICES": "-1"}
+SAMPLE_GAMES = [
+    "sample_1\te2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8",
+    "sample_2\td2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8 g1f3 h7h6 g5h4 b7b6 c4d5 f6d5",
+    "sample_3\tc2c4 e7e5 b1c3 g8f6 g2g3 d7d5 c4d5 f6d5 f1g2 d5b6 g1f3 b8c6 e1g1 f8e7 d2d3 e8g8",
+]
 
 
-def run_uci_batch(exe: Path, commands: list[str], timeout: float = 60.0) -> str:
-    """Run synchronous UCI commands followed by quit and return stdout."""
+def make_env(overrides: dict[str, str] | None) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(overrides or {})
+    return env
+
+
+def run_uci_batch(
+    exe: Path,
+    commands: list[str],
+    timeout: float = 60.0,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Run synchronous UCI commands followed by quit and return stdout+stderr."""
     payload = "\n".join([*commands, "quit"]) + "\n"
     proc = subprocess.run(
         [str(exe)],
@@ -28,15 +51,20 @@ def run_uci_batch(exe: Path, commands: list[str], timeout: float = 60.0) -> str:
         text=True,
         capture_output=True,
         cwd=str(exe.parent),
+        env=make_env(env),
         timeout=timeout,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Exit code {proc.returncode}: {proc.stderr.strip()}")
-    return proc.stdout
+    return proc.stdout + proc.stderr
 
 
 def run_uci_search(
-    exe: Path, setup_cmds: list[str], go_cmd: str, timeout: float = 90.0
+    exe: Path,
+    setup_cmds: list[str],
+    go_cmd: str,
+    timeout: float = 90.0,
+    env: dict[str, str] | None = None,
 ) -> str:
     """Run an interactive UCI search until bestmove arrives, then quit cleanly."""
     proc = subprocess.Popen(
@@ -46,6 +74,7 @@ def run_uci_search(
         stderr=subprocess.STDOUT,
         text=True,
         cwd=str(exe.parent),
+        env=make_env(env),
         bufsize=1,
     )
     assert proc.stdin is not None and proc.stdout is not None
@@ -54,20 +83,16 @@ def run_uci_search(
         for cmd in [*setup_cmds, "isready"]:
             proc.stdin.write(cmd + "\n")
         proc.stdin.flush()
-
         for line in proc.stdout:
             lines.append(line.rstrip("\r\n"))
             if lines[-1] == "readyok":
                 break
-
         proc.stdin.write(go_cmd + "\n")
         proc.stdin.flush()
-
         for line in proc.stdout:
             lines.append(line.rstrip("\r\n"))
             if lines[-1].startswith("bestmove "):
                 break
-
         proc.stdin.write("quit\n")
         proc.stdin.flush()
         proc.stdin.close()
@@ -76,7 +101,6 @@ def run_uci_search(
         proc.kill()
         proc.wait()
         raise
-
     if rc != 0:
         raise RuntimeError(f"Non-zero exit code {rc} during search")
     return "\n".join(lines)
@@ -99,12 +123,42 @@ def extract_bestmove(output: str) -> str:
     return m.group(1)
 
 
+def parse_bench_nodes(output: str) -> int:
+    m = re.search(r"Nodes searched\s*:\s*(\d+)", output)
+    if not m:
+        raise AssertionError(f"Could not parse bench nodes from:\n{output}")
+    return int(m.group(1))
+
+
+def parse_batch_analyze(output: str) -> dict[str, str]:
+    """Parse key metrics from batch_analyze stdout summary."""
+    fields: dict[str, str] = {}
+    for pat in (
+        r"actual_mode=(\S+)",
+        r"fallback_to_cpu=(\S+)",
+        r"total_evals=(\d+)",
+        r"blunders=(\d+)",
+        r"mistakes=(\d+)",
+        r"inaccuracies=(\d+)",
+        r"total_cpl=(\d+)",
+        r"checksum=(0x[0-9a-fA-F]+)",
+    ):
+        m = re.search(pat, output)
+        if not m:
+            raise AssertionError(f"Missing '{pat}' in batch_analyze output:\n{output}")
+        key = pat.split("=")[0]
+        fields[key] = m.group(1)
+    return fields
+
+
 def test_uci_options(exe: Path) -> str:
     out = run_uci_batch(exe, ["uci"])
     for expected in ["UseGPU", "GPUDevice", EXPECTED_GPUMODE, "GPUBatchSize", "uciok"]:
         if expected not in out:
             raise AssertionError(f"Missing '{expected}' in uci output")
-    return "UseGPU, GPUDevice, GPUMode (UCI-spec combo), GPUBatchSize, uciok"
+    if "gpusearch" in out.lower():
+        raise AssertionError("Obsolete gpusearch option still present in uci output")
+    return "UseGPU, GPUDevice, GPUMode (hybrid/persistent/batch/cpu), GPUBatchSize, uciok"
 
 
 def test_compiler_metadata(exe: Path) -> str:
@@ -128,78 +182,91 @@ def test_gpuinfo(exe: Path) -> str:
 
 def test_gpubench(exe: Path) -> str:
     out = run_uci_batch(exe, ["gpubench"], timeout=120.0)
-    for token in ["mlp_max_err=0", "full_max_err=0", "delta_max_err=0"]:
+    for token in [
+        "mlp_max_err=0",
+        "full_max_err=0",
+        "delta_max_err=0",
+        "compact_max_err=0 (raw=0, scaled=0)",
+        "Compact-4096",
+        "Compact-8192",
+    ]:
         if token not in out:
             raise AssertionError(f"Expected bit-exact '{token}' in gpubench:\n{out}")
     lines = [
         "  " + l.strip()
         for l in out.splitlines()
-        if l.startswith(("Accuracy", "Batch ", "Delta "))
+        if l.startswith(("Accuracy", "Batch ", "Compact-", "Delta "))
     ]
     return "\n" + "\n".join(lines)
 
 
 def test_gpumode_switching(exe: Path) -> str:
     cmds = [
-        "setoption name GPUMode value persistent",
-        "gpuinfo",
-        "setoption name GPUMode value batch",
-        "gpuinfo",
-        "setoption name GPUMode value cpu",
-        "gpuinfo",
-        "setoption name GPUMode value var",
-        "gpuinfo",
-        "setoption name GPUMode value invalid",
-        "gpuinfo",
-        "setoption name GPUMode value hybrid",
-        "gpuinfo",
+        "setoption name GPUMode value persistent", "gpuinfo",
+        "setoption name GPUMode value batch", "gpuinfo",
+        "setoption name GPUMode value cpu", "gpuinfo",
+        "setoption name GPUMode value var", "gpuinfo",
+        "setoption name GPUMode value invalid", "gpuinfo",
+        "setoption name GPUMode value gpusearch", "gpuinfo",
+        "setoption name GPUMode value hybrid", "gpuinfo",
     ]
     out = run_uci_batch(exe, cmds)
     modes = re.findall(r"mode:\s*(\w+)", out)
-    expected = ["persistent", "batch", "cpu", "cpu", "cpu", "hybrid"]
+    expected = ["persistent", "batch", "cpu", "cpu", "cpu", "cpu", "hybrid"]
     if modes != expected:
         raise AssertionError(f"Mode sequence mismatch: got {modes}, expected {expected}")
-    return "->".join(modes) + " (var/invalid rejected safely)"
+    return "->".join(modes) + " (var/invalid/gpusearch rejected safely)"
 
 
 def test_eval_parity(exe: Path) -> str:
-    positions = [
-        ("startpos", "position startpos"),
-        ("kiwipete", f"position fen {KIWIPETE_FEN}"),
-    ]
+    positions = [("startpos", "position startpos"), ("kiwipete", f"position fen {KIWIPETE_FEN}")]
     details: list[str] = []
     for label, pos_cmd in positions:
         results: dict[str, tuple[str, str]] = {}
         for mode in ("cpu", "hybrid", "persistent", "batch"):
             out = run_uci_batch(exe, [f"setoption name GPUMode value {mode}", "isready", pos_cmd, "eval"])
             results[mode] = parse_eval_scores(out)
-        unique = set(results.values())
-        if len(unique) != 1:
+        if len(set(results.values())) != 1:
             raise AssertionError(f"Eval mismatch on {label}: {results}")
-        nnue_u, final_w = next(iter(unique))
+        nnue_u, final_w = next(iter(results.values()))
         details.append(f"{label}={nnue_u}/{final_w}")
     return ", ".join(details) + " identical across cpu/hybrid/persistent/batch"
 
 
+def test_batch_analyze_parity(exe: Path) -> str:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
+        tmp.write("\n".join(SAMPLE_GAMES) + "\n")
+        sample_path = Path(tmp.name)
+    try:
+        summary_parts: list[str] = []
+        for level in ("ply0", "ply1"):
+            parsed: dict[str, dict[str, str]] = {}
+            for mode in ("gpu", "cpu", "cpu-fresh"):
+                out = run_uci_batch(exe, [f"batch_analyze {mode} {sample_path} {level} 4 256"], timeout=60.0)
+                parsed[mode] = parse_batch_analyze(out)
+            keys = ("total_evals", "blunders", "mistakes", "inaccuracies", "total_cpl", "checksum")
+            sigs = {tuple(parsed[m][k] for k in keys) for m in ("gpu", "cpu", "cpu-fresh")}
+            if len(sigs) != 1:
+                raise AssertionError(f"batch_analyze {level} parity mismatch: {parsed}")
+            if parsed["gpu"]["actual_mode"] != "gpu" or parsed["gpu"]["fallback_to_cpu"] != "false":
+                raise AssertionError(f"Expected active GPU execution on {level}: {parsed['gpu']}")
+            summary_parts.append(f"{level}={parsed['gpu']['checksum']} ({parsed['gpu']['total_evals']} evals)")
+        return ", ".join(summary_parts) + " identical across gpu/cpu/cpu-fresh"
+    finally:
+        sample_path.unlink(missing_ok=True)
+
+
 def test_search_standard_and_960(exe: Path) -> str:
-    cases = [
-        ("startpos", "false", "position startpos"),
-        ("chess960", "true", f"position fen {CHESS960_FEN}"),
-    ]
+    cases = [("startpos", "false", "position startpos"), ("chess960", "true", f"position fen {CHESS960_FEN}")]
     moves: list[str] = []
     for label, is960, pos_cmd in cases:
         for mode in ("hybrid", "persistent"):
             out = run_uci_search(
                 exe,
-                [
-                    f"setoption name UCI_Chess960 value {is960}",
-                    f"setoption name GPUMode value {mode}",
-                    pos_cmd,
-                ],
+                [f"setoption name UCI_Chess960 value {is960}", f"setoption name GPUMode value {mode}", pos_cmd],
                 "go depth 12",
             )
-            bm = extract_bestmove(out)
-            moves.append(f"{label}/{mode}={bm}")
+            moves.append(f"{label}/{mode}={extract_bestmove(out)}")
     return ", ".join(moves)
 
 
@@ -208,16 +275,67 @@ def test_multithread_stress(exe: Path) -> str:
     for mode in ("hybrid", "persistent"):
         out = run_uci_search(
             exe,
-            [
-                "setoption name Threads value 16",
-                f"setoption name GPUMode value {mode}",
-                "position startpos",
-            ],
+            ["setoption name Threads value 16", f"setoption name GPUMode value {mode}", "position startpos"],
             "go depth 12",
         )
-        bm = extract_bestmove(out)
-        moves.append(f"Threads=16/{mode}={bm}")
+        moves.append(f"Threads=16/{mode}={extract_bestmove(out)}")
     return ", ".join(moves)
+
+
+def test_fallback_gpuinfo(exe: Path) -> str:
+    out = run_uci_batch(exe, ["uci", "gpuinfo", "gpubench"], env=NO_GPU_ENV)
+    for token in [
+        "Active GPU ready: no (CPU fallback active)",
+        "mode: cpu",
+        EXPECTED_FALLBACK_GPUMODE,
+        "option name UseGPU type check default false",
+        "GPU benchmark skipped",
+    ]:
+        if token not in out:
+            raise AssertionError(f"Missing '{token}' in no-GPU output:\n{out}")
+    return "CUDA_VISIBLE_DEVICES=-1 -> CPU fallback active, UseGPU=false, GPUMode default cpu"
+
+
+def test_fallback_eval_parity(exe: Path) -> str:
+    details: list[str] = []
+    for label, pos_cmd in [("startpos", "position startpos"), ("kiwipete", f"position fen {KIWIPETE_FEN}")]:
+        ref = parse_eval_scores(run_uci_batch(exe, ["setoption name GPUMode value cpu", pos_cmd, "eval"]))
+        fb = parse_eval_scores(run_uci_batch(exe, [pos_cmd, "eval"], env=NO_GPU_ENV))
+        if ref != fb:
+            raise AssertionError(f"Fallback eval mismatch on {label}: cpu={ref} fallback={fb}")
+        details.append(f"{label}={fb[0]}/{fb[1]}")
+    return ", ".join(details) + " identical to GPUMode=cpu"
+
+
+def test_fallback_batch_analyze(exe: Path) -> str:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
+        tmp.write("\n".join(SAMPLE_GAMES) + "\n")
+        sample_path = Path(tmp.name)
+    try:
+        ref_out = run_uci_batch(exe, [f"batch_analyze cpu {sample_path} ply1 4 256"], timeout=60.0)
+        fb_out = run_uci_batch(exe, [f"batch_analyze gpu {sample_path} ply1 4 256"], timeout=60.0, env=NO_GPU_ENV)
+        ref = parse_batch_analyze(ref_out)
+        fb = parse_batch_analyze(fb_out)
+        if fb["actual_mode"] != "cpu" or fb["fallback_to_cpu"] != "true":
+            raise AssertionError(f"Expected automatic CPU fallback, got: {fb}")
+        if ref["checksum"] != fb["checksum"] or ref["total_cpl"] != fb["total_cpl"]:
+            raise AssertionError(f"Fallback batch_analyze mismatch: ref={ref} fb={fb}")
+        return f"batch_analyze gpu without GPU -> actual_mode=cpu, checksum={fb['checksum']}"
+    finally:
+        sample_path.unlink(missing_ok=True)
+
+
+def test_fallback_bench(exe: Path) -> str:
+    out = run_uci_batch(
+        exe,
+        ["setoption name GPUMode value hybrid", "bench 16 1 12"],
+        timeout=240.0,
+        env=NO_GPU_ENV,
+    )
+    nodes = parse_bench_nodes(out)
+    if nodes != EXPECTED_BENCH_NODES:
+        raise AssertionError(f"Fallback bench nodes {nodes} != {EXPECTED_BENCH_NODES}")
+    return f"bench 16 1 12 = {nodes} nodes (exact)"
 
 
 def main() -> int:
@@ -231,11 +349,16 @@ def main() -> int:
         ("UCI options registration", test_uci_options),
         ("Compiler CUDA metadata", test_compiler_metadata),
         ("GPU device & VRAM info", test_gpuinfo),
-        ("GPU benchmark & bit-exact accuracy", test_gpubench),
+        ("GPU benchmark & Compact bit-exact accuracy", test_gpubench),
         ("GPUMode switching & rejection", test_gpumode_switching),
         ("Eval parity across all modes", test_eval_parity),
+        ("Batch analyze GPU vs CPU checksum parity", test_batch_analyze_parity),
         ("Standard & Chess960 depth-12 search", test_search_standard_and_960),
         ("16-thread hybrid & persistent stress", test_multithread_stress),
+        ("No-GPU fallback gpuinfo/uci/gpubench", test_fallback_gpuinfo),
+        ("No-GPU fallback eval parity", test_fallback_eval_parity),
+        ("No-GPU fallback batch_analyze gpu -> cpu", test_fallback_batch_analyze),
+        ("No-GPU fallback bench node parity", test_fallback_bench),
     ]
 
     failures = 0
