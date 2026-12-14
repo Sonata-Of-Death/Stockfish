@@ -117,6 +117,19 @@ sf_always_inline IndexType FullThreats::make_index(
          + threat_luts.lut2[type_of(attacker)][from_oriented][to_oriented];
 }
 
+void FullThreats::copy_luts(u32 outLut1[PIECE_NB][PIECE_NB][2],
+                            u16 outLut2[PIECE_TYPE_NB][SQUARE_NB][SQUARE_NB]) {
+    for (int a = 0; a < PIECE_NB; ++a)
+        for (int b = 0; b < PIECE_NB; ++b)
+            for (int dir = 0; dir < 2; ++dir)
+                outLut1[a][b][dir] = threat_luts.lut1[a][b][dir];
+
+    for (int pt = 0; pt < PIECE_TYPE_NB; ++pt)
+        for (int from = 0; from < SQUARE_NB; ++from)
+            for (int to = 0; to < SQUARE_NB; ++to)
+                outLut2[pt][from][to] = threat_luts.lut2[pt][from][to];
+}
+
 // Get a list of indices for active features in ascending order
 
 void FullThreats::append_active_indices(Color perspective, const Position& pos, IndexList& active) {

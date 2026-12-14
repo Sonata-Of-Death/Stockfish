@@ -21,12 +21,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <memory>
 #include <sstream>
 #include <vector>
 
 #include "../bitboard.h"
+#include "../evaluate.h"
 #include "../movegen.h"
 #include "../nnue/features/full_threats.h"
 #include "../nnue/features/k32h3.h"
@@ -36,6 +38,7 @@
 #include "../nnue/nnue_feature_transformer.h"
 #include "../nnue/nnue_raw_weights.h"
 #include "../position.h"
+#include "../ucioption.h"
 
 namespace Stockfish::GPU {
 
@@ -141,7 +144,7 @@ void GpuEvaluator::stop_persistent_driver() {
     if (driverThread_.joinable())
     {
         {
-            std::lock_guard<std::mutex> lk(batchMutex_);
+            std::lock_guard<std::mutex> lk(driverMutex_);
             searchActive_ = false;
             driverStop_   = true;
         }
@@ -165,7 +168,8 @@ bool GpuEvaluator::upload_network(const Eval::NNUE::Network& net, std::string& e
         return false;
     }
 
-    std::lock_guard<std::mutex> batchLock(batchMutex_);
+    std::lock_guard<std::mutex> driverLock(driverMutex_);
+    sharedCache_.clear();
     return backend_.upload_network(*raw, errorOut);
 }
 
@@ -174,7 +178,7 @@ void GpuEvaluator::begin_search() {
         || mode_.load(std::memory_order_acquire) != GpuMode::Persistent)
         return;
 
-    std::unique_lock<std::mutex> lk(batchMutex_);
+    std::unique_lock<std::mutex> lk(driverMutex_);
     if (!driverThread_.joinable() || searchActive_)
         return;
 
@@ -192,7 +196,7 @@ void GpuEvaluator::begin_search() {
 }
 
 void GpuEvaluator::end_search() {
-    std::unique_lock<std::mutex> lk(batchMutex_);
+    std::unique_lock<std::mutex> lk(driverMutex_);
     if (!searchActive_ && !persistentActive_.load(std::memory_order_acquire))
         return;
 
@@ -206,7 +210,7 @@ void GpuEvaluator::persistent_driver_loop() {
     for (;;)
     {
         {
-            std::unique_lock<std::mutex> lk(batchMutex_);
+            std::unique_lock<std::mutex> lk(driverMutex_);
             driverCv_.wait(lk, [this] { return driverStop_ || searchActive_; });
             if (driverStop_)
                 break;
@@ -215,7 +219,7 @@ void GpuEvaluator::persistent_driver_loop() {
         while (true)
         {
             {
-                std::lock_guard<std::mutex> lk(batchMutex_);
+                std::lock_guard<std::mutex> lk(driverMutex_);
                 if (driverStop_ || !searchActive_)
                     break;
             }
@@ -223,7 +227,7 @@ void GpuEvaluator::persistent_driver_loop() {
             std::string err;
             if (!backend_.launch_persistent_slice(120, err))
             {
-                std::lock_guard<std::mutex> lk(batchMutex_);
+                std::lock_guard<std::mutex> lk(driverMutex_);
                 searchActive_ = false;
                 persistentActive_.store(false, std::memory_order_release);
                 doneCv_.notify_all();
@@ -237,7 +241,7 @@ void GpuEvaluator::persistent_driver_loop() {
         }
 
         {
-            std::lock_guard<std::mutex> lk(batchMutex_);
+            std::lock_guard<std::mutex> lk(driverMutex_);
             persistentActive_.store(false, std::memory_order_release);
             doneCv_.notify_all();
         }
@@ -330,8 +334,7 @@ bool GpuEvaluator::evaluate_batch_full(const GpuFullRequest* requests,
     if (!is_available() || count <= 0)
         return count <= 0;
 
-    std::lock_guard<std::mutex> lk(batchMutex_);
-    std::string                 err;
+    std::string err;
     if (!backend_.eval_batch_full(requests, count, reinterpret_cast<int32_t*>(outRawNnue), err))
         return false;
 
@@ -346,8 +349,7 @@ bool GpuEvaluator::evaluate_batch_mlp(const GpuMlpRequest* requests,
     if (!is_available() || count <= 0)
         return count <= 0;
 
-    std::lock_guard<std::mutex> lk(batchMutex_);
-    std::string                 err;
+    std::string err;
     if (!backend_.eval_batch_mlp(requests, count, reinterpret_cast<int32_t*>(outRawNnue), err))
         return false;
 
@@ -368,8 +370,7 @@ bool GpuEvaluator::evaluate_delta_batch(
     for (int c = 0; c < COLOR_NB; ++c)
         unpermute_accumulator_row(parentPermutedAcc[c].data(), parentLogical[c]);
 
-    std::lock_guard<std::mutex> lk(batchMutex_);
-    std::string                 err;
+    std::string err;
     if (!backend_.eval_delta_batch(&parentLogical[0][0], children, count,
                                    reinterpret_cast<int32_t*>(outRawNnue), err))
         return false;
@@ -377,6 +378,41 @@ bool GpuEvaluator::evaluate_delta_batch(
     gpuEvals_.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
     gpuBatches_.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool GpuEvaluator::evaluate_batch_compact(const GpuCompactPosition* positions,
+                                          int                       count,
+                                          Value*                    outRawNnue,
+                                          Value*                    outScaled) {
+    if (!is_available() || count <= 0)
+        return count <= 0;
+
+    std::string err;
+    if (!backend_.eval_batch_compact(positions, count, reinterpret_cast<int32_t*>(outRawNnue),
+                                     reinterpret_cast<int32_t*>(outScaled), err))
+        return false;
+
+    gpuEvals_.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
+    gpuBatches_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void GpuEvaluator::pack_compact_position(const Position&            pos,
+                                         const Eval::NNUE::Network& net,
+                                         GpuCompactPosition&        out) {
+    static_assert(sizeof(Piece) == 1, "Piece must be 1 byte for GpuCompactPosition");
+    static_assert(VALUE_TB_LOSS_IN_MAX_PLY + 1 == -31506 && VALUE_TB_WIN_IN_MAX_PLY - 1 == 31506,
+                  "CUDA compact scaling bounds must match types.h");
+
+    std::memcpy(out.board, pos.piece_array().data(), 64);
+    out.ksq[0]     = static_cast<uint8_t>(pos.square<KING>(WHITE));
+    out.ksq[1]     = static_cast<uint8_t>(pos.square<KING>(BLACK));
+    out.stm        = static_cast<uint8_t>(pos.side_to_move());
+    out.rule50     = static_cast<uint8_t>(std::clamp(pos.rule50_count(), 0, 255));
+    out.bucket     = static_cast<int16_t>(net.layer_stack_bucket(pos));
+    const int mat  = 521 * pos.count<PAWN>() + pos.non_pawn_material();
+    out.material   = static_cast<int16_t>(std::clamp(mat, -32768, 32767));
+    out.reserved   = 0;
 }
 
 bool GpuEvaluator::extract_full_request(const Position&            pos,
@@ -471,6 +507,16 @@ bool GpuEvaluator::extract_delta_child(const Position&            childPos,
     return true;
 }
 
+bool GpuEvaluator::probe_shared_cache(Key key, Value& outRawNnue) const {
+    return sharedCache_.probe(key, outRawNnue);
+}
+
+void GpuEvaluator::store_shared_cache(Key key, Value rawNnue) {
+    sharedCache_.store(key, rawNnue);
+}
+
+void GpuEvaluator::clear_shared_cache() { sharedCache_.clear(); }
+
 std::string GpuEvaluator::format_gpu_info() const {
     const auto         devices = query_cuda_devices();
     std::ostringstream ss;
@@ -482,7 +528,8 @@ std::string GpuEvaluator::format_gpu_info() const {
            << (d.totalGlobalMem / (1024 * 1024)) << " MiB total, "
            << (d.freeGlobalMem / (1024 * 1024)) << " MiB free)\n";
     }
-    ss << "Active GPU ready: " << (backend_.is_ready() ? "yes" : "no")
+    const bool ready = backend_.is_ready();
+    ss << "Active GPU ready: " << (ready ? "yes" : "no (CPU fallback active)")
        << ", enabled: " << (enabled_.load(std::memory_order_relaxed) ? "true" : "false")
        << ", mode: " << mode_to_string(mode_.load(std::memory_order_relaxed))
        << ", batchSize: " << batchSize_.load(std::memory_order_relaxed)
@@ -497,7 +544,7 @@ std::string GpuEvaluator::format_gpu_info() const {
     return ss.str();
 }
 
-std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) const {
+std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) {
     if (!backend_.is_ready())
         return "[ERROR] GPU backend is not initialized or NNUE weights are not uploaded.";
 
@@ -514,43 +561,58 @@ std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) cons
       "k7/2n1n3/1nbNbn2/2NbRBn1/1nbRQR2/2NBRBN1/3N1N2/7K w - - 0 1",
       "K7/8/8/BNQNQNB1/N5N1/R1Q1q2r/n5n1/bnqnqnbk w - - 0 1",
       "2r2rk1/1bqnbpp1/1p1ppn1p/pP6/N1p1P3/P2B1N1P/1BP2PP1/R2QR1K1 b - - 0 15",
+      "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
+      "2k5/3P4/8/8/8/8/4p3/4K3 w - - 0 1",
+      "4k3/8/8/3b4/4N3/8/8/2K5 w - - 45 60",
+      "1k6/8/8/8/8/8/2R5/6K1 b - - 80 70",
+      "2kr3r/ppp2ppp/2n1b3/3q4/3P4/2N2N2/PPP2PPP/R2Q1RK1 b - - 12 12",
+      "8/8/3k4/3b4/8/3N4/3K4/8 w - - 90 100",
     };
 
     auto accStack = std::make_unique<NN::AccumulatorStack>();
     auto caches   = std::make_unique<NN::AccumulatorCaches>(net);
 
-    const int                   nFens = static_cast<int>(fens.size());
-    std::vector<Value>          cpuRefs(nFens);
-    std::vector<GpuMlpRequest>  mlpReqs(nFens);
-    std::vector<GpuFullRequest> fullReqs(nFens);
+    const int                       nFens = static_cast<int>(fens.size());
+    std::vector<Value>              cpuRawRefs(nFens);
+    std::vector<Value>              cpuScaledRefs(nFens);
+    std::vector<GpuMlpRequest>      mlpReqs(nFens);
+    std::vector<GpuFullRequest>     fullReqs(nFens);
+    std::vector<GpuCompactPosition> compactReqs(nFens);
 
     for (int i = 0; i < nFens; ++i)
     {
         Position pos;
         accStack->reset();
         pos.set(fens[i], false);
-        cpuRefs[i] = net.evaluate(pos, *accStack, *caches);
+        cpuRawRefs[i]    = net.evaluate(pos, *accStack, *caches);
+        cpuScaledRefs[i] = Eval::scale_evaluation(cpuRawRefs[i], pos);
         build_mlp_from_permuted_acc(accStack->latest().accumulation, pos.side_to_move(),
                                     net.layer_stack_bucket(pos), mlpReqs[i]);
         extract_full_request(pos, net, fullReqs[i]);
+        pack_compact_position(pos, net, compactReqs[i]);
     }
 
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(2);
     {
-        std::lock_guard<std::mutex> lk(batchMutex_);
-        std::string                 err;
-        std::vector<int32_t>        mlpOut(nFens), fullOut(nFens);
+        std::string          err;
+        std::vector<int32_t> mlpOut(nFens), fullOut(nFens);
+        std::vector<int32_t> compactRawOut(nFens), compactScaledOut(nFens);
         if (!backend_.eval_batch_mlp(mlpReqs.data(), nFens, mlpOut.data(), err)
-            || !backend_.eval_batch_full(fullReqs.data(), nFens, fullOut.data(), err))
+            || !backend_.eval_batch_full(fullReqs.data(), nFens, fullOut.data(), err)
+            || !backend_.eval_batch_compact(compactReqs.data(), nFens, compactRawOut.data(),
+                                            compactScaledOut.data(), err))
             return "[ERROR] GPU benchmark failed: " + err;
 
-        int32_t mlpErr = 0, fullErr = 0;
+        int32_t mlpErr = 0, fullErr = 0, compactRawErr = 0, compactScaledErr = 0;
         for (int i = 0; i < nFens; ++i)
         {
-            mlpErr  = std::max(mlpErr, std::abs(mlpOut[i] - int32_t(cpuRefs[i])));
-            fullErr = std::max(fullErr, std::abs(fullOut[i] - int32_t(cpuRefs[i])));
+            mlpErr           = std::max(mlpErr, std::abs(mlpOut[i] - int32_t(cpuRawRefs[i])));
+            fullErr          = std::max(fullErr, std::abs(fullOut[i] - int32_t(cpuRawRefs[i])));
+            compactRawErr    = std::max(compactRawErr, std::abs(compactRawOut[i] - int32_t(cpuRawRefs[i])));
+            compactScaledErr = std::max(compactScaledErr, std::abs(compactScaledOut[i] - int32_t(cpuScaledRefs[i])));
         }
+        const int32_t compactErr = std::max(compactRawErr, compactScaledErr);
 
         // Delta accuracy check on legal non-refresh children of kiwipete
         Position parentPos;
@@ -593,21 +655,25 @@ std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) cons
 
         ss << "Accuracy (" << nFens << " FENs, " << children.size()
            << " delta children): mlp_max_err=" << mlpErr << ", full_max_err=" << fullErr
-           << ", delta_max_err=" << deltaErr << "\n";
+           << ", delta_max_err=" << deltaErr << ", compact_max_err=" << compactErr
+           << " (raw=" << compactRawErr << ", scaled=" << compactScaledErr << ")\n";
 
         for (int batchN : {64, 256, 1024, 4096})
         {
-            std::vector<GpuMlpRequest>  bMlp(batchN);
-            std::vector<GpuFullRequest> bFull(batchN);
-            std::vector<int32_t>        bOut(batchN);
+            std::vector<GpuMlpRequest>      bMlp(batchN);
+            std::vector<GpuFullRequest>     bFull(batchN);
+            std::vector<GpuCompactPosition> bCompact(batchN);
+            std::vector<int32_t>            bOut(batchN);
             for (int i = 0; i < batchN; ++i)
             {
-                bMlp[i]  = mlpReqs[i % nFens];
-                bFull[i] = fullReqs[i % nFens];
+                bMlp[i]     = mlpReqs[i % nFens];
+                bFull[i]    = fullReqs[i % nFens];
+                bCompact[i] = compactReqs[i % nFens];
             }
 
             backend_.eval_batch_mlp(bMlp.data(), batchN, bOut.data(), err);
             backend_.eval_batch_full(bFull.data(), batchN, bOut.data(), err);
+            backend_.eval_batch_compact(bCompact.data(), batchN, nullptr, bOut.data(), err);
 
             constexpr int Iters = 20;
             const auto    t0    = std::chrono::steady_clock::now();
@@ -617,13 +683,35 @@ std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) cons
             for (int it = 0; it < Iters; ++it)
                 backend_.eval_batch_full(bFull.data(), batchN, bOut.data(), err);
             const auto t2 = std::chrono::steady_clock::now();
+            for (int it = 0; it < Iters; ++it)
+                backend_.eval_batch_compact(bCompact.data(), batchN, nullptr, bOut.data(), err);
+            const auto t3 = std::chrono::steady_clock::now();
 
-            const double usMlp  = std::chrono::duration<double, std::micro>(t1 - t0).count() / Iters;
-            const double usFull = std::chrono::duration<double, std::micro>(t2 - t1).count() / Iters;
-            const double mepsMlp  = batchN / usMlp;
-            const double mepsFull = batchN / usFull;
-            ss << "Batch " << std::setw(4) << batchN << ": MLP " << mepsMlp << " MEval/s ("
-               << usMlp << " us) | FULL " << mepsFull << " MEval/s (" << usFull << " us)\n";
+            const double usMlp     = std::chrono::duration<double, std::micro>(t1 - t0).count() / Iters;
+            const double usFull    = std::chrono::duration<double, std::micro>(t2 - t1).count() / Iters;
+            const double usCompact = std::chrono::duration<double, std::micro>(t3 - t2).count() / Iters;
+            ss << "Batch " << std::setw(4) << batchN << ": MLP " << (batchN / usMlp) << " MEval/s ("
+               << usMlp << " us) | FULL " << (batchN / usFull) << " MEval/s (" << usFull
+               << " us) | Compact-" << batchN << " " << (batchN / usCompact) << " MEval/s ("
+               << usCompact << " us)\n";
+        }
+
+        {
+            constexpr int                   CompactN = 8192;
+            std::vector<GpuCompactPosition> bCompact(CompactN);
+            std::vector<int32_t>            bOut(CompactN);
+            for (int i = 0; i < CompactN; ++i)
+                bCompact[i] = compactReqs[i % nFens];
+            backend_.eval_batch_compact(bCompact.data(), CompactN, nullptr, bOut.data(), err);
+
+            constexpr int Iters = 20;
+            const auto    t0    = std::chrono::steady_clock::now();
+            for (int it = 0; it < Iters; ++it)
+                backend_.eval_batch_compact(bCompact.data(), CompactN, nullptr, bOut.data(), err);
+            const auto   t1        = std::chrono::steady_clock::now();
+            const double usCompact = std::chrono::duration<double, std::micro>(t1 - t0).count() / Iters;
+            ss << "Compact-" << CompactN << ": " << (CompactN / usCompact) << " MEval/s ("
+               << usCompact << " us)\n";
         }
 
         if (!children.empty())
@@ -653,8 +741,8 @@ bool GpuEvaluator::is_available() const { return backend_.is_ready(); }
 bool GpuEvaluator::is_enabled() const { return enabled_.load(std::memory_order_relaxed); }
 
 bool GpuEvaluator::is_hybrid_active() const {
-    return is_available() && enabled_.load(std::memory_order_relaxed)
-        && mode_.load(std::memory_order_relaxed) != GpuMode::Cpu;
+    const GpuMode m = mode_.load(std::memory_order_relaxed);
+    return is_available() && enabled_.load(std::memory_order_relaxed) && m != GpuMode::Cpu;
 }
 
 bool GpuEvaluator::is_persistent_active() const {

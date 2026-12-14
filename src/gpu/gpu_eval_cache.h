@@ -20,45 +20,55 @@
 #define GPU_EVAL_CACHE_H_INCLUDED
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 #include "../types.h"
 
 namespace Stockfish::GPU {
 
-// Per-worker direct-mapped Zobrist evaluation cache storing raw NNUE scores.
-class GpuEvalCache {
+// Lock-free thread-safe direct-mapped Zobrist evaluation cache storing raw NNUE scores.
+// Layout per 64-bit entry: bits [16..63] = 48-bit key tag (key >> 16),
+// bits [0..15] = biased rawNnue (rawNnue + 32768). Entry == 0 means empty.
+class GpuSharedEvalCache {
    public:
-    static constexpr std::size_t Size = 4096;
+    static constexpr std::size_t Size = 131072;  // 131072 * 8B = 1 MiB
     static constexpr std::size_t Mask = Size - 1;
 
-    struct Entry {
-        Key   key     = 0;
-        Value rawNnue = 0;
-        bool  valid   = false;
-    };
+    GpuSharedEvalCache() { clear(); }
 
     bool probe(Key key, Value& outRawNnue) const {
-        const Entry& e = entries_[static_cast<std::size_t>(key) & Mask];
-        if (e.valid && e.key == key)
-        {
-            outRawNnue = e.rawNnue;
-            return true;
-        }
-        return false;
+        const uint64_t tag = key >> 16;
+        if (tag == 0)
+            return false;
+
+        const uint64_t packed =
+          entries_[static_cast<std::size_t>(key) & Mask].load(std::memory_order_relaxed);
+        if (packed == 0 || (packed >> 16) != tag)
+            return false;
+
+        outRawNnue = static_cast<Value>(static_cast<int32_t>(packed & 0xFFFFULL) - 32768);
+        return true;
     }
 
     void store(Key key, Value rawNnue) {
-        Entry& e  = entries_[static_cast<std::size_t>(key) & Mask];
-        e.key     = key;
-        e.rawNnue = rawNnue;
-        e.valid   = true;
+        const uint64_t tag = key >> 16;
+        if (tag == 0 || rawNnue < -32768 || rawNnue > 32767)
+            return;
+
+        const uint64_t biased = static_cast<uint16_t>(static_cast<int32_t>(rawNnue) + 32768);
+        const uint64_t packed = (key & ~0xFFFFULL) | biased;
+        entries_[static_cast<std::size_t>(key) & Mask].store(packed, std::memory_order_relaxed);
     }
 
-    void clear() { entries_.fill(Entry{}); }
+    void clear() {
+        for (auto& e : entries_)
+            e.store(0, std::memory_order_relaxed);
+    }
 
    private:
-    std::array<Entry, Size> entries_{};
+    std::array<std::atomic<uint64_t>, Size> entries_{};
 };
 
 }  // namespace Stockfish::GPU

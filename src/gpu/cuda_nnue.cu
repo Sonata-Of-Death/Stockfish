@@ -18,23 +18,48 @@
 
 #include "cuda_nnue.h"
 
+#include "../nnue/features/full_threats.h"
+
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Stockfish::GPU {
 
 namespace {
 
-constexpr int MLP_WARPS_PER_BLOCK = 8;
-constexpr int BLOCK_THREADS       = 128;
+constexpr int MLP_WARPS_PER_BLOCK    = 8;
+constexpr int BLOCK_THREADS          = 128;
+constexpr int PERSISTENT_GRID_BLOCKS = CUDA_STREAM_POOL_SIZE;
+constexpr int PERSISTENT_SLICE_MS    = 120;
+
+constexpr uint32_t COMPACT_THREAT_DIMS = 59808u;
+constexpr uint32_t COMPACT_PP_BASE     = 59808u;
+constexpr int32_t  COMPACT_SCALE_MIN   = -31506;
+constexpr int32_t  COMPACT_SCALE_MAX   = 31506;
+
+static_assert(PIECE_NB == 16, "Compact kernel expects PIECE_NB == 16");
+static_assert(PIECE_TYPE_NB == 8, "Compact kernel expects PIECE_TYPE_NB == 8");
+static_assert(SQUARE_NB == 64, "Compact kernel expects SQUARE_NB == 64");
+
+__constant__ uint64_t c_pawnPairBB[64];
+__constant__ uint64_t c_knightAttacks[64];
+__constant__ uint64_t c_diagMasks[64];
+__constant__ uint64_t c_antidiagMasks[64];
+
+struct DeviceCompactLuts {
+    const uint32_t* threatLut1;
+    const uint16_t* threatLut2;
+};
 
 struct DeviceNetworkView {
     const int16_t* ftBiases;
@@ -53,6 +78,7 @@ bool check_cuda(cudaError_t err, const char* context, std::string& errorOut) {
     if (err == cudaSuccess)
         return true;
     errorOut = std::string(context) + ": " + cudaGetErrorString(err);
+    (void)cudaGetLastError();
     return false;
 }
 
@@ -425,15 +451,21 @@ __global__ void nnue_persistent_worker_kernel(DeviceNetworkView  net,
                     break;
                 }
 
-                for (int s = blockIdx.x; s < slotCount; s += gridDim.x)
+                for (int i = 0; i < slotCount; ++i)
                 {
-                    if (__ldcv(const_cast<const uint32_t*>(&slots[s].state)) == SLOT_READY)
+                    const int idx = (blockIdx.x * 4 + i) % slotCount;
+                    if (__ldcv(const_cast<const uint32_t*>(&slots[idx].state)) == SLOT_READY)
                     {
-                        __threadfence_system();
-                        slots[s].state = SLOT_BUSY;
-                        s_slotIdx      = s;
-                        s_kind         = __ldcv(&slots[s].kind);
-                        break;
+                        if (atomicCAS(
+                              reinterpret_cast<unsigned int*>(const_cast<uint32_t*>(&slots[idx].state)),
+                              SLOT_READY, SLOT_BUSY)
+                            == SLOT_READY)
+                        {
+                            __threadfence_system();
+                            s_slotIdx = idx;
+                            s_kind    = __ldcv(&slots[idx].kind);
+                            break;
+                        }
                     }
                 }
 
@@ -484,15 +516,393 @@ __global__ void nnue_persistent_worker_kernel(DeviceNetworkView  net,
     }
 }
 
+__device__ __forceinline__ uint64_t hyperbola_line(uint64_t occupied,
+                                                   uint64_t r_bb,
+                                                   uint64_t r_rev,
+                                                   uint64_t mask) {
+    const uint64_t o   = occupied & mask;
+    const uint64_t fwd = o - r_bb;
+    const uint64_t rev = __brevll(__brevll(o) - r_rev);
+    return (fwd ^ rev) & mask;
+}
+
+__device__ __forceinline__ uint64_t gpu_bishop_attacks(int sq, uint64_t occupied) {
+    const uint64_t r_bb  = 1ULL << sq;
+    const uint64_t r_rev = 1ULL << (63 - sq);
+    return hyperbola_line(occupied, r_bb, r_rev, c_diagMasks[sq])
+         | hyperbola_line(occupied, r_bb, r_rev, c_antidiagMasks[sq]);
+}
+
+__device__ __forceinline__ uint64_t gpu_rook_attacks(int sq, uint64_t occupied) {
+    const uint64_t r_bb     = 1ULL << sq;
+    const uint64_t r_rev    = 1ULL << (63 - sq);
+    const uint64_t rankMask = (0xFFULL << (sq & 56)) ^ r_bb;
+    const uint64_t fileMask = (0x0101010101010101ULL << (sq & 7)) ^ r_bb;
+    return hyperbola_line(occupied, r_bb, r_rev, rankMask)
+         | hyperbola_line(occupied, r_bb, r_rev, fileMask);
+}
+
+__device__ __forceinline__ int32_t scale_evaluation_gpu(int32_t rawNnue,
+                                                        int16_t material,
+                                                        uint8_t rule50) {
+    int32_t v = rawNnue;
+    v += static_cast<int32_t>((static_cast<int64_t>(material) * v) / 90649LL);
+    v -= (v * static_cast<int32_t>(rule50)) / 189;
+    if (v < COMPACT_SCALE_MIN)
+        v = COMPACT_SCALE_MIN;
+    else if (v > COMPACT_SCALE_MAX)
+        v = COMPACT_SCALE_MAX;
+    return v;
+}
+
+__global__ void nnue_compact_eval_kernel(DeviceNetworkView         net,
+                                         const uint32_t*           threatLut1,
+                                         const uint16_t*           threatLut2,
+                                         const GpuCompactPosition* positions,
+                                         int                       count,
+                                         int32_t*                  outRawNnue,
+                                         int32_t*                  outScaled) {
+    const int posIdx = blockIdx.x;
+    if (posIdx >= count)
+        return;
+
+    __shared__ GpuCompactPosition s_pos;
+    __shared__ uint32_t           s_bb[9][2];
+    __shared__ uint32_t           s_psqFeat[2][MAX_PSQ_ACTIVE];
+    __shared__ uint16_t           s_thrFeat[2][MAX_THREAT_PP_ACTIVE];
+    __shared__ int                s_psqCount[2];
+    __shared__ int                s_thrCount[2];
+    __shared__ alignas(16) int16_t s_acc[2][L1];
+    __shared__ uint32_t            s_transformed32[L1 / 4];
+
+    const int tid = threadIdx.x;
+    if (tid < 20)
+    {
+        reinterpret_cast<uint32_t*>(&s_pos)[tid] =
+          reinterpret_cast<const uint32_t*>(&positions[posIdx])[tid];
+    }
+    if (tid < 2)
+    {
+        s_psqCount[tid] = 0;
+        s_thrCount[tid] = 0;
+    }
+    __syncthreads();
+
+    // Warps 0 and 1 (tid 0..63) build the 64-bit bitboards via __ballot_sync.
+    if (tid < 64)
+    {
+        const uint8_t  pc     = s_pos.board[tid];
+        const uint8_t  pt     = pc & 7;
+        const int      warpId = tid >> 5;
+        const int      lane   = tid & 31;
+        const uint32_t mOcc   = __ballot_sync(0xFFFFFFFFu, pc != 0);
+        const uint32_t mWPawn = __ballot_sync(0xFFFFFFFFu, pc == 1);
+        const uint32_t mBPawn = __ballot_sync(0xFFFFFFFFu, pc == 9);
+        const uint32_t mPawnT = __ballot_sync(0xFFFFFFFFu, pt == 2 || pt == 4);
+        const uint32_t mMinT  = __ballot_sync(0xFFFFFFFFu, pt >= 1 && pt <= 4);
+        const uint32_t mQrnT  = __ballot_sync(0xFFFFFFFFu, pt >= 1 && pt <= 5);
+        const uint32_t mWQ    = __ballot_sync(0xFFFFFFFFu, pc == 5);
+        const uint32_t mBQ    = __ballot_sync(0xFFFFFFFFu, pc == 13);
+        const uint32_t mRQ    = __ballot_sync(0xFFFFFFFFu, pt == 4 || pt == 5);
+        if (lane == 0)
+        {
+            s_bb[0][warpId] = mOcc;
+            s_bb[1][warpId] = mWPawn;
+            s_bb[2][warpId] = mBPawn;
+            s_bb[3][warpId] = mPawnT;
+            s_bb[4][warpId] = mMinT;
+            s_bb[5][warpId] = mQrnT;
+            s_bb[6][warpId] = mWQ;
+            s_bb[7][warpId] = mBQ;
+            s_bb[8][warpId] = mRQ;
+        }
+    }
+    __syncthreads();
+
+    auto load_bb = [&](int idx) -> uint64_t {
+        return (static_cast<uint64_t>(s_bb[idx][1]) << 32) | static_cast<uint64_t>(s_bb[idx][0]);
+    };
+
+    const uint64_t occupied           = load_bb(0);
+    const uint64_t wPawns             = load_bb(1);
+    const uint64_t bPawns             = load_bb(2);
+    const uint64_t pawnTargets        = load_bb(3);
+    const uint64_t minorSliderTargets = load_bb(4);
+    const uint64_t queenTargets       = load_bb(5);
+
+    const int p  = tid >> 6;  // 0 = WHITE, 1 = BLACK
+    const int sq = tid & 63;
+
+    const bool hasEnemyQueen = (p == 0) ? ((s_bb[7][0] | s_bb[7][1]) != 0u)
+                                        : ((s_bb[6][0] | s_bb[6][1]) != 0u);
+    const bool hasHeavy      = (s_bb[8][0] | s_bb[8][1]) != 0u;
+    const int  psqBlock      = hasEnemyQueen ? 2 : (hasHeavy ? 1 : 0);
+
+    const uint32_t ksqP   = s_pos.ksq[p];
+    const uint32_t flip   = 56u * static_cast<uint32_t>(p);
+    const uint32_t orient = (((ksqP & 7u) < 4u) ? 7u : 0u) ^ flip;
+
+    const uint8_t pc = s_pos.board[sq];
+    const uint8_t pt = pc & 7;
+
+    // 1. K32H3 PSQ feature extraction
+    if (pc != 0)
+    {
+        const uint32_t kFlip      = ksqP ^ flip;
+        const uint32_t kRank      = kFlip >> 3;
+        const uint32_t kFile      = kFlip & 7u;
+        const uint32_t kFileMir   = kFile < 4u ? kFile : (7u - kFile);
+        const uint32_t kingBucket = ((7u - kRank) * 4u + kFileMir) * 704u;
+        const uint32_t col        = pc >> 3;
+        const uint32_t psi =
+          (pt == 6) ? 640u : (((static_cast<uint32_t>(pt) - 1u) * 2u + (col ^ static_cast<uint32_t>(p))) * 64u);
+        const uint32_t feat = static_cast<uint32_t>(psqBlock) * 22528u
+                            + ((static_cast<uint32_t>(sq) ^ orient) + kingBucket + psi);
+        const int outPos = atomicAdd(&s_psqCount[p], 1);
+        if (outPos < MAX_PSQ_ACTIVE)
+            s_psqFeat[p][outPos] = feat;
+    }
+
+    // 2. PP_3Wide pawn-pair feature extraction
+    const uint64_t allPawns = wPawns | bPawns;
+    const uint64_t sqBit    = 1ULL << sq;
+    if ((allPawns & sqBit) != 0ULL)
+    {
+        const uint64_t higherMask = ~(sqBit | (sqBit - 1ULL));
+        uint64_t       partners   = c_pawnPairBB[sq] & allPawns & higherMask;
+        if (partners != 0ULL)
+        {
+            const uint32_t aCol    = static_cast<uint32_t>((bPawns >> sq) & 1ULL);
+            const uint32_t aOrient = static_cast<uint32_t>(sq) ^ orient;
+            const uint32_t aId     = 48u * (aCol ^ static_cast<uint32_t>(p)) + aOrient - 8u;
+            while (partners != 0ULL)
+            {
+                const uint32_t to =
+                  static_cast<uint32_t>(__ffsll(static_cast<long long>(partners)) - 1);
+                partners &= partners - 1ULL;
+                const uint32_t bCol    = static_cast<uint32_t>((bPawns >> to) & 1ULL);
+                const uint32_t bOrient = to ^ orient;
+                const uint32_t bId     = 48u * (bCol ^ static_cast<uint32_t>(p)) + bOrient - 8u;
+                const uint32_t hi      = aId > bId ? aId : bId;
+                const uint32_t lo      = aId < bId ? aId : bId;
+                const uint32_t ppFeat  = (hi * (hi - 1u)) / 2u + lo + COMPACT_PP_BASE;
+                const int      outPos  = atomicAdd(&s_thrCount[p], 1);
+                if (outPos < MAX_THREAT_PP_ACTIVE)
+                    s_thrFeat[p][outPos] = static_cast<uint16_t>(ppFeat);
+            }
+        }
+    }
+
+    // 3. FullThreats feature extraction
+    if (pc != 0 && pt != 6)
+    {
+        uint64_t atk = 0ULL;
+        if (pt == 1)
+        {
+            constexpr uint64_t fileABB = 0x0101010101010101ULL;
+            constexpr uint64_t fileHBB = 0x8080808080808080ULL;
+            if ((pc >> 3) == 0)
+                atk = (((sqBit & ~fileHBB) << 9) | ((sqBit & ~fileABB) << 7)) & pawnTargets;
+            else
+                atk = (((sqBit & ~fileABB) >> 9) | ((sqBit & ~fileHBB) >> 7)) & pawnTargets;
+        }
+        else if (pt == 2)
+        {
+            atk = c_knightAttacks[sq] & queenTargets;
+        }
+        else if (pt == 3)
+        {
+            atk = gpu_bishop_attacks(sq, occupied) & minorSliderTargets;
+        }
+        else if (pt == 4)
+        {
+            atk = gpu_rook_attacks(sq, occupied) & minorSliderTargets;
+        }
+        else
+        {
+            atk = (gpu_bishop_attacks(sq, occupied) | gpu_rook_attacks(sq, occupied)) & queenTargets;
+        }
+
+        const uint32_t  fromOrient = static_cast<uint32_t>(sq) ^ orient;
+        const uint32_t  swap       = 8u * static_cast<uint32_t>(p);
+        const uint32_t  attkrO     = static_cast<uint32_t>(pc) ^ swap;
+        const uint16_t* lut2Row    = threatLut2 + (static_cast<uint32_t>(pt) * 64u + fromOrient) * 64u;
+
+        while (atk != 0ULL)
+        {
+            const uint32_t to =
+              static_cast<uint32_t>(__ffsll(static_cast<long long>(atk)) - 1);
+            atk &= atk - 1ULL;
+            const uint32_t attacked = s_pos.board[to];
+            const uint32_t toOrient = to ^ orient;
+            const uint32_t attkdO   = attacked ^ swap;
+            const uint32_t dir      = (fromOrient < toOrient) ? 1u : 0u;
+            const uint32_t base     = __ldg(&threatLut1[(attkrO * 16u + attkdO) * 2u + dir]);
+            if (base < COMPACT_THREAT_DIMS)
+            {
+                const uint32_t idx = base + static_cast<uint32_t>(__ldg(&lut2Row[toOrient]));
+                if (idx < COMPACT_THREAT_DIMS)
+                {
+                    const int outPos = atomicAdd(&s_thrCount[p], 1);
+                    if (outPos < MAX_THREAT_PP_ACTIVE)
+                        s_thrFeat[p][outPos] = static_cast<uint16_t>(idx);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+
+    // 4. Vectorized int4 (LDG.E.128) accumulation across both perspectives in parallel
+    const int elemBase = sq * 16;
+    int16_t   acc[16];
+    {
+        const int4     b0    = __ldg(reinterpret_cast<const int4*>(net.ftBiases + elemBase));
+        const int4     b1    = __ldg(reinterpret_cast<const int4*>(net.ftBiases + elemBase + 8));
+        const int16_t* b0p   = reinterpret_cast<const int16_t*>(&b0);
+        const int16_t* b1p   = reinterpret_cast<const int16_t*>(&b1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+        {
+            acc[k]     = b0p[k];
+            acc[k + 8] = b1p[k];
+        }
+    }
+
+    const int nPsq = s_psqCount[p] < MAX_PSQ_ACTIVE ? s_psqCount[p] : MAX_PSQ_ACTIVE;
+    for (int i = 0; i < nPsq; ++i)
+    {
+        const std::size_t feat  = s_psqFeat[p][i];
+        const int4        w     = __ldg(reinterpret_cast<const int4*>(net.psqWeights + feat * L1 + elemBase));
+        const int8_t*     bytes = reinterpret_cast<const int8_t*>(&w);
+#pragma unroll
+        for (int k = 0; k < 16; ++k)
+            acc[k] = static_cast<int16_t>(acc[k] + static_cast<int32_t>(bytes[k]));
+    }
+
+    const int nThr = s_thrCount[p] < MAX_THREAT_PP_ACTIVE ? s_thrCount[p] : MAX_THREAT_PP_ACTIVE;
+    for (int i = 0; i < nThr; ++i)
+    {
+        const std::size_t feat  = s_thrFeat[p][i];
+        const int4        w     = __ldg(reinterpret_cast<const int4*>(net.threatAndPpWeights + feat * L1 + elemBase));
+        const int8_t*     bytes = reinterpret_cast<const int8_t*>(&w);
+#pragma unroll
+        for (int k = 0; k < 16; ++k)
+            acc[k] = static_cast<int16_t>(acc[k] + static_cast<int32_t>(bytes[k]));
+    }
+
+#pragma unroll
+    for (int k = 0; k < 16; ++k)
+        s_acc[p][elemBase + k] = acc[k];
+
+    __syncthreads();
+    const int stm = static_cast<int>(s_pos.stm & 1u);
+    pairwise_transform_128(s_acc, s_transformed32, stm, stm ^ 1, tid);
+    __syncthreads();
+
+    if (tid < 32)
+    {
+        const int32_t rawNnue =
+          eval_mlp_warp(net, reinterpret_cast<const uint8_t*>(s_transformed32),
+                        static_cast<int32_t>(s_pos.bucket), tid);
+        if (tid == 0)
+        {
+            if (outRawNnue != nullptr)
+                outRawNnue[posIdx] = rawNnue;
+            if (outScaled != nullptr)
+                outScaled[posIdx] = scale_evaluation_gpu(rawNnue, s_pos.material, s_pos.rule50);
+        }
+    }
+}
+
 }  // namespace
 
-struct CudaNnueBackend::Impl {
-    GpuDeviceInfo info{};
-    bool          initialized   = false;
-    bool          networkLoaded = false;
+struct StreamSlot {
+    std::atomic<bool> inUse{false};
+    cudaStream_t      stream = nullptr;
 
-    cudaStream_t batchStream      = nullptr;
-    cudaStream_t persistentStream = nullptr;
+    GpuMlpRequest*    d_mlpReqs   = nullptr;
+    GpuMlpRequest*    h_mlpReqs   = nullptr;
+    int               mlpCap      = 0;
+
+    GpuFullRequest*   d_fullReqs  = nullptr;
+    GpuFullRequest*   h_fullReqs  = nullptr;
+    int               fullCap     = 0;
+
+    int16_t*          d_parentAcc = nullptr;
+    int16_t*          h_parentAcc = nullptr;
+    GpuDeltaChild*    d_deltaReqs = nullptr;
+    GpuDeltaChild*    h_deltaReqs = nullptr;
+    int               deltaCap    = 0;
+
+    int32_t*          d_outValues = nullptr;
+    int32_t*          h_outValues = nullptr;
+    int               outCap      = 0;
+
+    GpuCompactPosition* d_compactReqs = nullptr;
+    GpuCompactPosition* h_compactReqs = nullptr;
+    int                 compactCap    = 0;
+
+    int32_t*          d_outScaled   = nullptr;
+    int32_t*          h_outScaled   = nullptr;
+    int               outScaledCap  = 0;
+
+    void release_resources() {
+        if (stream != nullptr)
+        {
+            cudaStreamSynchronize(stream);
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+        free_device(d_mlpReqs);
+        free_host_pinned(h_mlpReqs);
+        mlpCap = 0;
+
+        free_device(d_fullReqs);
+        free_host_pinned(h_fullReqs);
+        fullCap = 0;
+
+        free_device(d_parentAcc);
+        free_host_pinned(h_parentAcc);
+
+        free_device(d_deltaReqs);
+        free_host_pinned(h_deltaReqs);
+        deltaCap = 0;
+
+        free_device(d_outValues);
+        free_host_pinned(h_outValues);
+        outCap = 0;
+
+        free_device(d_compactReqs);
+        free_host_pinned(h_compactReqs);
+        compactCap = 0;
+
+        free_device(d_outScaled);
+        free_host_pinned(h_outScaled);
+        outScaledCap = 0;
+
+        inUse.store(false, std::memory_order_release);
+    }
+};
+
+struct ScopedStreamSlot {
+    StreamSlot* slot = nullptr;
+    explicit ScopedStreamSlot(StreamSlot* s) : slot(s) {}
+    ~ScopedStreamSlot() {
+        if (slot != nullptr)
+            slot->inUse.store(false, std::memory_order_release);
+    }
+    ScopedStreamSlot(const ScopedStreamSlot&)            = delete;
+    ScopedStreamSlot& operator=(const ScopedStreamSlot&) = delete;
+};
+
+struct CudaNnueBackend::Impl {
+    GpuDeviceInfo     info{};
+    std::atomic<bool> initialized{false};
+    std::atomic<bool> networkLoaded{false};
+
+    std::array<StreamSlot, CUDA_STREAM_POOL_SIZE> streamSlots{};
+    cudaStream_t                                  persistentStream = nullptr;
 
     // Network weights in VRAM
     int16_t*    d_ftBiases           = nullptr;
@@ -507,24 +917,9 @@ struct CudaNnueBackend::Impl {
     uint32_t    storedLayerStacks    = 0;
     std::size_t networkBytes         = 0;
 
-    // Scratch buffers for batch evaluation
-    GpuMlpRequest*  d_mlpReqs    = nullptr;
-    GpuMlpRequest*  h_mlpReqs    = nullptr;
-    int             mlpCap       = 0;
-
-    GpuFullRequest* d_fullReqs   = nullptr;
-    GpuFullRequest* h_fullReqs   = nullptr;
-    int             fullCap      = 0;
-
-    int16_t*        d_parentAcc  = nullptr;
-    int16_t*        h_parentAcc  = nullptr;
-    GpuDeltaChild*  d_deltaReqs  = nullptr;
-    GpuDeltaChild*  h_deltaReqs  = nullptr;
-    int             deltaCap     = 0;
-
-    int32_t*        d_outValues  = nullptr;
-    int32_t*        h_outValues  = nullptr;
-    int             outCap       = 0;
+    // Compact evaluation LUTs in VRAM
+    uint32_t*   d_threatLut1         = nullptr;
+    uint16_t*   d_threatLut2         = nullptr;
 
     // Zero-copy host-mapped buffers for persistent worker
     GpuPersistentSlot* h_slots    = nullptr;
@@ -548,7 +943,12 @@ struct CudaNnueBackend::Impl {
         };
     }
 
+    DeviceCompactLuts compact_luts_view() const {
+        return DeviceCompactLuts{d_threatLut1, d_threatLut2};
+    }
+
     void free_network() {
+        networkLoaded.store(false, std::memory_order_release);
         free_device(d_ftBiases);
         free_device(d_psqWeights);
         free_device(d_threatAndPpWeights);
@@ -560,16 +960,15 @@ struct CudaNnueBackend::Impl {
         free_device(d_fc2WeightsPacked);
         storedLayerStacks = 0;
         networkBytes      = 0;
-        networkLoaded     = false;
     }
 
     template<typename DevT, typename HostT>
-    bool ensure_pair(DevT*&      dPtr,
-                     HostT*&     hPtr,
-                     int&        cap,
-                     int         needed,
-                     const char* label,
-                     std::string& errorOut) {
+    static bool ensure_pair(DevT*&       dPtr,
+                            HostT*&      hPtr,
+                            int&         cap,
+                            int          needed,
+                            const char*  label,
+                            std::string& errorOut) {
         if (needed <= cap)
             return true;
         const int newCap = std::max(needed, std::max(cap * 2, 256));
@@ -588,31 +987,63 @@ struct CudaNnueBackend::Impl {
         return true;
     }
 
-    bool ensure_out_cap(int needed, std::string& errorOut) {
-        return ensure_pair(d_outValues, h_outValues, outCap, needed, "alloc outValues", errorOut);
+    StreamSlot* acquire_stream_slot() {
+        for (;;)
+        {
+            for (int idx = 0; idx < CUDA_STREAM_POOL_SIZE; ++idx)
+            {
+                if (!streamSlots[idx].inUse.exchange(true, std::memory_order_acquire))
+                    return &streamSlots[idx];
+            }
+            std::this_thread::yield();
+        }
     }
 
     bool ensure_ready_device(std::string& errorOut) const {
-        if (!initialized || !networkLoaded)
+        if (!initialized.load(std::memory_order_acquire)
+            || !networkLoaded.load(std::memory_order_acquire))
         {
             errorOut = "CUDA NNUE backend is not ready.";
             return false;
         }
         return check_cuda(cudaSetDevice(info.deviceId), "cudaSetDevice", errorOut);
     }
+
+    static bool finish_batch(StreamSlot&  slot,
+                             int          count,
+                             int32_t*     outValues,
+                             const char*  d2hLabel,
+                             const char*  syncLabel,
+                             std::string& errorOut) {
+        if (!check_cuda(cudaMemcpyAsync(slot.h_outValues, slot.d_outValues,
+                                        std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                        slot.stream),
+                        d2hLabel, errorOut)
+            || !check_cuda(cudaStreamSynchronize(slot.stream), syncLabel, errorOut))
+            return false;
+
+        std::memcpy(outValues, slot.h_outValues, std::size_t(count) * sizeof(int32_t));
+        return true;
+    }
 };
 
 std::vector<GpuDeviceInfo> query_cuda_devices() {
     std::vector<GpuDeviceInfo> devices;
     int                        count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
+    const cudaError_t          err   = cudaGetDeviceCount(&count);
+    (void)cudaGetLastError();
+    if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver || err != cudaSuccess
+        || count <= 0)
         return devices;
 
     for (int i = 0; i < count; ++i)
     {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, i) != cudaSuccess)
+        {
+            (void)cudaGetLastError();
             continue;
+        }
 
         GpuDeviceInfo info;
         info.deviceId     = i;
@@ -624,6 +1055,8 @@ std::vector<GpuDeviceInfo> query_cuda_devices() {
         int clockKHz = 0;
         if (cudaDeviceGetAttribute(&clockKHz, cudaDevAttrClockRate, i) == cudaSuccess)
             info.clockRateKHz = clockKHz;
+        else
+            (void)cudaGetLastError();
 
         info.totalGlobalMem = prop.totalGlobalMem;
         info.supportsDp4a   = (prop.major > 6) || (prop.major == 6 && prop.minor >= 1);
@@ -634,7 +1067,13 @@ std::vector<GpuDeviceInfo> query_cuda_devices() {
             std::size_t freeMem = 0, totalMem = 0;
             if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess)
                 info.freeGlobalMem = freeMem;
+            else
+                (void)cudaGetLastError();
             cudaSetDevice(prevDev);
+        }
+        else
+        {
+            (void)cudaGetLastError();
         }
         devices.push_back(std::move(info));
     }
@@ -645,37 +1084,53 @@ CudaNnueBackend::~CudaNnueBackend() { shutdown(); }
 
 bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
     shutdown();
+    (void)cudaGetLastError();
 
-    int count = 0;
-    if (!check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount", errorOut) || count <= 0)
+    int               count    = 0;
+    const cudaError_t countErr = cudaGetDeviceCount(&count);
+    (void)cudaGetLastError();
+    if (countErr == cudaErrorNoDevice || countErr == cudaErrorInsufficientDriver || count <= 0)
     {
-        if (errorOut.empty())
-            errorOut = "No CUDA-capable GPU detected.";
+        errorOut = (countErr == cudaErrorInsufficientDriver)
+                   ? "CUDA driver insufficient or unavailable; falling back to CPU"
+                   : "No CUDA-capable GPU detected; falling back to CPU";
         return false;
     }
+    if (countErr != cudaSuccess)
+        return check_cuda(countErr, "cudaGetDeviceCount", errorOut);
+
     if (deviceId < 0 || deviceId >= count)
     {
-        errorOut = "Invalid CUDA device index.";
+        errorOut = "Invalid CUDA device index; falling back to CPU";
+        return false;
+    }
+
+    cudaDeviceProp prop{};
+    if (!check_cuda(cudaGetDeviceProperties(&prop, deviceId), "cudaGetDeviceProperties", errorOut))
+        return false;
+
+    const bool supportsDp4a = (prop.major > 6) || (prop.major == 6 && prop.minor >= 1);
+    if (!supportsDp4a)
+    {
+        errorOut = "GPU compute capability sm_" + std::to_string(prop.major) + "."
+                 + std::to_string(prop.minor)
+                 + " unsupported (requires sm_61+ for INT8 dp4a); falling back to CPU";
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (!prop.canMapHostMemory)
+    {
+        errorOut = "Selected CUDA device does not support mapped host memory; falling back to CPU";
         return false;
     }
 
     const cudaError_t flagErr = cudaSetDeviceFlags(cudaDeviceMapHost);
     if (flagErr != cudaSuccess && flagErr != cudaErrorSetOnActiveProcess)
-    {
-        check_cuda(flagErr, "cudaSetDeviceFlags", errorOut);
-        return false;
-    }
+        return check_cuda(flagErr, "cudaSetDeviceFlags", errorOut);
+    (void)cudaGetLastError();
+
     if (!check_cuda(cudaSetDevice(deviceId), "cudaSetDevice", errorOut))
         return false;
-
-    cudaDeviceProp prop{};
-    if (!check_cuda(cudaGetDeviceProperties(&prop, deviceId), "cudaGetDeviceProperties", errorOut))
-        return false;
-    if (!prop.canMapHostMemory)
-    {
-        errorOut = "Selected CUDA device does not support mapped host memory.";
-        return false;
-    }
 
     impl_ = new Impl();
     impl_->info.deviceId       = deviceId;
@@ -684,27 +1139,37 @@ bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
     impl_->info.computeMinor   = prop.minor;
     impl_->info.smCount        = prop.multiProcessorCount;
     impl_->info.totalGlobalMem = prop.totalGlobalMem;
-    impl_->info.supportsDp4a   = (prop.major > 6) || (prop.major == 6 && prop.minor >= 1);
+    impl_->info.supportsDp4a   = supportsDp4a;
 
     int clockKHz = 0;
     if (cudaDeviceGetAttribute(&clockKHz, cudaDevAttrClockRate, deviceId) == cudaSuccess)
         impl_->info.clockRateKHz = clockKHz;
+    else
+        (void)cudaGetLastError();
 
     std::size_t freeMem = 0, totalMem = 0;
     if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess)
         impl_->info.freeGlobalMem = freeMem;
+    else
+        (void)cudaGetLastError();
 
-    if (!impl_->info.supportsDp4a)
+    for (auto& slot : impl_->streamSlots)
     {
-        errorOut = "CUDA device does not support __dp4a (requires SM >= 6.1).";
-        shutdown();
-        return false;
+        if (!check_cuda(cudaStreamCreateWithFlags(&slot.stream, cudaStreamNonBlocking),
+                        "cudaStreamCreate pool slot", errorOut)
+            || !check_cuda(cudaMalloc(&slot.d_parentAcc, 2 * L1 * sizeof(int16_t)),
+                           "cudaMalloc slot parentAcc", errorOut)
+            || !check_cuda(cudaHostAlloc(&slot.h_parentAcc, 2 * L1 * sizeof(int16_t),
+                                         cudaHostAllocDefault),
+                           "cudaHostAlloc slot parentAcc", errorOut))
+        {
+            shutdown();
+            return false;
+        }
     }
 
-    if (!check_cuda(cudaStreamCreateWithFlags(&impl_->batchStream, cudaStreamNonBlocking),
-                    "cudaStreamCreate batch", errorOut)
-        || !check_cuda(cudaStreamCreateWithFlags(&impl_->persistentStream, cudaStreamNonBlocking),
-                       "cudaStreamCreate persistent", errorOut))
+    if (!check_cuda(cudaStreamCreateWithFlags(&impl_->persistentStream, cudaStreamNonBlocking),
+                    "cudaStreamCreate persistent", errorOut))
     {
         shutdown();
         return false;
@@ -729,7 +1194,7 @@ bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
         shutdown();
         return false;
     }
-    impl_->h_stopFlag = stopRaw;
+    impl_->h_stopFlag  = stopRaw;
     *impl_->h_stopFlag = 0;
     uint32_t* dStopRaw = nullptr;
     if (!check_cuda(cudaHostGetDevicePointer(&dStopRaw, stopRaw, 0),
@@ -740,23 +1205,109 @@ bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
     }
     impl_->d_stopFlag = dStopRaw;
 
-    if (!check_cuda(cudaMalloc(&impl_->d_parentAcc, 2 * L1 * sizeof(int16_t)),
-                    "cudaMalloc parentAcc", errorOut)
-        || !check_cuda(cudaHostAlloc(&impl_->h_parentAcc, 2 * L1 * sizeof(int16_t),
-                                     cudaHostAllocDefault),
-                       "cudaHostAlloc parentAcc", errorOut))
+    // Upload compact-kernel geometry & threat LUTs once per device init
     {
-        shutdown();
-        return false;
+        std::array<uint64_t, 64> hPawnPairBB{};
+        std::array<uint64_t, 64> hKnightAttacks{};
+        std::array<uint64_t, 64> hDiagMasks{};
+        std::array<uint64_t, 64> hAntidiagMasks{};
+
+        for (int sq = 0; sq < 64; ++sq)
+        {
+            const int r = sq >> 3;
+            const int f = sq & 7;
+
+            uint64_t pp = 0ULL;
+            for (int r2 = 1; r2 <= 6; ++r2)
+            {
+                for (int df = -1; df <= 1; ++df)
+                {
+                    const int f2 = f + df;
+                    if (f2 >= 0 && f2 < 8)
+                    {
+                        const int s2 = r2 * 8 + f2;
+                        if (s2 != sq)
+                            pp |= (1ULL << s2);
+                    }
+                }
+            }
+            hPawnPairBB[sq] = pp;
+
+            uint64_t ka = 0ULL;
+            for (int dr : {-2, -1, 1, 2})
+            {
+                for (int df : {-2, -1, 1, 2})
+                {
+                    if (std::abs(dr) + std::abs(df) == 3)
+                    {
+                        const int r2 = r + dr;
+                        const int f2 = f + df;
+                        if (r2 >= 0 && r2 < 8 && f2 >= 0 && f2 < 8)
+                            ka |= (1ULL << (r2 * 8 + f2));
+                    }
+                }
+            }
+            hKnightAttacks[sq] = ka;
+
+            uint64_t dm = 0ULL;
+            uint64_t am = 0ULL;
+            for (int r2 = 0; r2 < 8; ++r2)
+            {
+                for (int f2 = 0; f2 < 8; ++f2)
+                {
+                    const int s2 = r2 * 8 + f2;
+                    if (s2 == sq)
+                        continue;
+                    if ((r2 - f2) == (r - f))
+                        dm |= (1ULL << s2);
+                    if ((r2 + f2) == (r + f))
+                        am |= (1ULL << s2);
+                }
+            }
+            hDiagMasks[sq]     = dm;
+            hAntidiagMasks[sq] = am;
+        }
+
+        u32 hLut1[PIECE_NB][PIECE_NB][2]{};
+        u16 hLut2[PIECE_TYPE_NB][SQUARE_NB][SQUARE_NB]{};
+        Eval::NNUE::Features::FullThreats::copy_luts(hLut1, hLut2);
+
+        const std::size_t lut1Count = sizeof(hLut1) / sizeof(uint32_t);
+        const std::size_t lut2Count = sizeof(hLut2) / sizeof(uint16_t);
+
+        if (!check_cuda(cudaMemcpyToSymbol(c_pawnPairBB, hPawnPairBB.data(), sizeof(hPawnPairBB)),
+                        "copy c_pawnPairBB", errorOut)
+            || !check_cuda(
+              cudaMemcpyToSymbol(c_knightAttacks, hKnightAttacks.data(), sizeof(hKnightAttacks)),
+              "copy c_knightAttacks", errorOut)
+            || !check_cuda(cudaMemcpyToSymbol(c_diagMasks, hDiagMasks.data(), sizeof(hDiagMasks)),
+                           "copy c_diagMasks", errorOut)
+            || !check_cuda(
+              cudaMemcpyToSymbol(c_antidiagMasks, hAntidiagMasks.data(), sizeof(hAntidiagMasks)),
+              "copy c_antidiagMasks", errorOut)
+            || !alloc_device(impl_->d_threatLut1, lut1Count, "alloc threatLut1", errorOut)
+            || !alloc_device(impl_->d_threatLut2, lut2Count, "alloc threatLut2", errorOut)
+            || !check_cuda(cudaMemcpy(impl_->d_threatLut1, hLut1, sizeof(hLut1),
+                                      cudaMemcpyHostToDevice),
+                           "copy threatLut1", errorOut)
+            || !check_cuda(cudaMemcpy(impl_->d_threatLut2, hLut2, sizeof(hLut2),
+                                      cudaMemcpyHostToDevice),
+                           "copy threatLut2", errorOut))
+        {
+            shutdown();
+            return false;
+        }
     }
 
-    impl_->initialized = true;
+    impl_->initialized.store(true, std::memory_order_release);
     return true;
 }
 
 void CudaNnueBackend::shutdown() {
     if (impl_ == nullptr)
         return;
+
+    impl_->initialized.store(false, std::memory_order_release);
 
     if (impl_->persistentActive)
     {
@@ -766,12 +1317,9 @@ void CudaNnueBackend::shutdown() {
         impl_->persistentActive = false;
     }
 
-    if (impl_->batchStream != nullptr)
-    {
-        cudaStreamSynchronize(impl_->batchStream);
-        cudaStreamDestroy(impl_->batchStream);
-        impl_->batchStream = nullptr;
-    }
+    for (auto& slot : impl_->streamSlots)
+        slot.release_resources();
+
     if (impl_->persistentStream != nullptr)
     {
         cudaStreamDestroy(impl_->persistentStream);
@@ -779,17 +1327,8 @@ void CudaNnueBackend::shutdown() {
     }
 
     impl_->free_network();
-
-    free_device(impl_->d_mlpReqs);
-    free_host_pinned(impl_->h_mlpReqs);
-    free_device(impl_->d_fullReqs);
-    free_host_pinned(impl_->h_fullReqs);
-    free_device(impl_->d_parentAcc);
-    free_host_pinned(impl_->h_parentAcc);
-    free_device(impl_->d_deltaReqs);
-    free_host_pinned(impl_->h_deltaReqs);
-    free_device(impl_->d_outValues);
-    free_host_pinned(impl_->h_outValues);
+    free_device(impl_->d_threatLut1);
+    free_device(impl_->d_threatLut2);
 
     free_host_pinned(impl_->h_slots);
     impl_->d_slots = nullptr;
@@ -802,6 +1341,7 @@ void CudaNnueBackend::shutdown() {
 
     delete impl_;
     impl_ = nullptr;
+    (void)cudaGetLastError();
 }
 
 bool CudaNnueBackend::upload_network_raw(const int16_t*        ftBiases,
@@ -818,7 +1358,7 @@ bool CudaNnueBackend::upload_network_raw(const int16_t*        ftBiases,
                                          const int32_t* const* fc2Biases,
                                          const int8_t* const*  fc2Weights,
                                          std::string&          errorOut) {
-    if (impl_ == nullptr || !impl_->initialized)
+    if (impl_ == nullptr || !impl_->initialized.load(std::memory_order_acquire))
     {
         errorOut = "CUDA backend is not initialized.";
         return false;
@@ -895,7 +1435,7 @@ bool CudaNnueBackend::upload_network_raw(const int16_t*        ftBiases,
                         + (fc0B.size() + fc0W.size() + fc1B.size() + fc1W.size() + fc2B.size()
                            + fc2W.size())
                             * sizeof(int32_t);
-    impl_->networkLoaded = true;
+    impl_->networkLoaded.store(true, std::memory_order_release);
     return true;
 }
 
@@ -912,33 +1452,29 @@ bool CudaNnueBackend::eval_batch_mlp(const GpuMlpRequest* requests,
     if (count <= 0)
         return true;
 
-    if (!impl_->ensure_pair(impl_->d_mlpReqs, impl_->h_mlpReqs, impl_->mlpCap, count,
-                            "alloc mlpReqs", errorOut)
-        || !impl_->ensure_out_cap(count, errorOut))
+    ScopedStreamSlot guard(impl_->acquire_stream_slot());
+    StreamSlot&      slot = *guard.slot;
+
+    if (!Impl::ensure_pair(slot.d_mlpReqs, slot.h_mlpReqs, slot.mlpCap, count, "alloc mlpReqs",
+                           errorOut)
+        || !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
+                              "alloc outValues", errorOut))
         return false;
 
-    std::memcpy(impl_->h_mlpReqs, requests, std::size_t(count) * sizeof(GpuMlpRequest));
-    if (!check_cuda(cudaMemcpyAsync(impl_->d_mlpReqs, impl_->h_mlpReqs,
+    std::memcpy(slot.h_mlpReqs, requests, std::size_t(count) * sizeof(GpuMlpRequest));
+    if (!check_cuda(cudaMemcpyAsync(slot.d_mlpReqs, slot.h_mlpReqs,
                                     std::size_t(count) * sizeof(GpuMlpRequest),
-                                    cudaMemcpyHostToDevice, impl_->batchStream),
+                                    cudaMemcpyHostToDevice, slot.stream),
                     "H2D mlpReqs", errorOut))
         return false;
 
     const int blocks = (count + MLP_WARPS_PER_BLOCK - 1) / MLP_WARPS_PER_BLOCK;
-    nnue_mlp_warp_kernel<<<blocks, MLP_WARPS_PER_BLOCK * 32, 0, impl_->batchStream>>>(
-      impl_->network_view(), impl_->d_mlpReqs, count, impl_->d_outValues);
+    nnue_mlp_warp_kernel<<<blocks, MLP_WARPS_PER_BLOCK * 32, 0, slot.stream>>>(
+      impl_->network_view(), slot.d_mlpReqs, count, slot.d_outValues);
     if (!check_cuda(cudaGetLastError(), "nnue_mlp_warp_kernel launch", errorOut))
         return false;
 
-    if (!check_cuda(cudaMemcpyAsync(impl_->h_outValues, impl_->d_outValues,
-                                    std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                    impl_->batchStream),
-                    "D2H mlp outValues", errorOut)
-        || !check_cuda(cudaStreamSynchronize(impl_->batchStream), "sync mlp", errorOut))
-        return false;
-
-    std::memcpy(outValues, impl_->h_outValues, std::size_t(count) * sizeof(int32_t));
-    return true;
+    return Impl::finish_batch(slot, count, outValues, "D2H mlp outValues", "sync mlp", errorOut);
 }
 
 bool CudaNnueBackend::eval_batch_full(const GpuFullRequest* requests,
@@ -954,32 +1490,28 @@ bool CudaNnueBackend::eval_batch_full(const GpuFullRequest* requests,
     if (count <= 0)
         return true;
 
-    if (!impl_->ensure_pair(impl_->d_fullReqs, impl_->h_fullReqs, impl_->fullCap, count,
-                            "alloc fullReqs", errorOut)
-        || !impl_->ensure_out_cap(count, errorOut))
+    ScopedStreamSlot guard(impl_->acquire_stream_slot());
+    StreamSlot&      slot = *guard.slot;
+
+    if (!Impl::ensure_pair(slot.d_fullReqs, slot.h_fullReqs, slot.fullCap, count, "alloc fullReqs",
+                           errorOut)
+        || !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
+                              "alloc outValues", errorOut))
         return false;
 
-    std::memcpy(impl_->h_fullReqs, requests, std::size_t(count) * sizeof(GpuFullRequest));
-    if (!check_cuda(cudaMemcpyAsync(impl_->d_fullReqs, impl_->h_fullReqs,
+    std::memcpy(slot.h_fullReqs, requests, std::size_t(count) * sizeof(GpuFullRequest));
+    if (!check_cuda(cudaMemcpyAsync(slot.d_fullReqs, slot.h_fullReqs,
                                     std::size_t(count) * sizeof(GpuFullRequest),
-                                    cudaMemcpyHostToDevice, impl_->batchStream),
+                                    cudaMemcpyHostToDevice, slot.stream),
                     "H2D fullReqs", errorOut))
         return false;
 
-    nnue_full_eval_kernel<<<count, BLOCK_THREADS, 0, impl_->batchStream>>>(
-      impl_->network_view(), impl_->d_fullReqs, count, impl_->d_outValues);
+    nnue_full_eval_kernel<<<count, BLOCK_THREADS, 0, slot.stream>>>(
+      impl_->network_view(), slot.d_fullReqs, count, slot.d_outValues);
     if (!check_cuda(cudaGetLastError(), "nnue_full_eval_kernel launch", errorOut))
         return false;
 
-    if (!check_cuda(cudaMemcpyAsync(impl_->h_outValues, impl_->d_outValues,
-                                    std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                    impl_->batchStream),
-                    "D2H full outValues", errorOut)
-        || !check_cuda(cudaStreamSynchronize(impl_->batchStream), "sync full", errorOut))
-        return false;
-
-    std::memcpy(outValues, impl_->h_outValues, std::size_t(count) * sizeof(int32_t));
-    return true;
+    return Impl::finish_batch(slot, count, outValues, "D2H full outValues", "sync full", errorOut);
 }
 
 bool CudaNnueBackend::eval_delta_batch(const int16_t*       parentAcc,
@@ -996,37 +1528,100 @@ bool CudaNnueBackend::eval_delta_batch(const int16_t*       parentAcc,
     if (count <= 0)
         return true;
 
-    if (!impl_->ensure_pair(impl_->d_deltaReqs, impl_->h_deltaReqs, impl_->deltaCap, count,
-                            "alloc deltaReqs", errorOut)
-        || !impl_->ensure_out_cap(count, errorOut))
+    ScopedStreamSlot guard(impl_->acquire_stream_slot());
+    StreamSlot&      slot = *guard.slot;
+
+    if (!Impl::ensure_pair(slot.d_deltaReqs, slot.h_deltaReqs, slot.deltaCap, count,
+                           "alloc deltaReqs", errorOut)
+        || !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
+                              "alloc outValues", errorOut))
         return false;
 
-    std::memcpy(impl_->h_parentAcc, parentAcc, 2 * L1 * sizeof(int16_t));
-    std::memcpy(impl_->h_deltaReqs, children, std::size_t(count) * sizeof(GpuDeltaChild));
+    std::memcpy(slot.h_parentAcc, parentAcc, 2 * L1 * sizeof(int16_t));
+    std::memcpy(slot.h_deltaReqs, children, std::size_t(count) * sizeof(GpuDeltaChild));
 
-    if (!check_cuda(cudaMemcpyAsync(impl_->d_parentAcc, impl_->h_parentAcc,
-                                    2 * L1 * sizeof(int16_t), cudaMemcpyHostToDevice,
-                                    impl_->batchStream),
+    if (!check_cuda(cudaMemcpyAsync(slot.d_parentAcc, slot.h_parentAcc,
+                                    2 * L1 * sizeof(int16_t), cudaMemcpyHostToDevice, slot.stream),
                     "H2D parentAcc", errorOut)
-        || !check_cuda(cudaMemcpyAsync(impl_->d_deltaReqs, impl_->h_deltaReqs,
+        || !check_cuda(cudaMemcpyAsync(slot.d_deltaReqs, slot.h_deltaReqs,
                                        std::size_t(count) * sizeof(GpuDeltaChild),
-                                       cudaMemcpyHostToDevice, impl_->batchStream),
+                                       cudaMemcpyHostToDevice, slot.stream),
                        "H2D deltaReqs", errorOut))
         return false;
 
-    nnue_delta_batch_kernel<<<count, BLOCK_THREADS, 0, impl_->batchStream>>>(
-      impl_->network_view(), impl_->d_parentAcc, impl_->d_deltaReqs, count, impl_->d_outValues);
+    nnue_delta_batch_kernel<<<count, BLOCK_THREADS, 0, slot.stream>>>(
+      impl_->network_view(), slot.d_parentAcc, slot.d_deltaReqs, count, slot.d_outValues);
     if (!check_cuda(cudaGetLastError(), "nnue_delta_batch_kernel launch", errorOut))
         return false;
 
-    if (!check_cuda(cudaMemcpyAsync(impl_->h_outValues, impl_->d_outValues,
-                                    std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                    impl_->batchStream),
-                    "D2H delta outValues", errorOut)
-        || !check_cuda(cudaStreamSynchronize(impl_->batchStream), "sync delta", errorOut))
+    return Impl::finish_batch(slot, count, outValues, "D2H delta outValues", "sync delta", errorOut);
+}
+
+bool CudaNnueBackend::eval_batch_compact(const GpuCompactPosition* positions,
+                                         int                       count,
+                                         int32_t*                  outRawNnue,
+                                         int32_t*                  outScaled,
+                                         std::string&              errorOut) {
+    if (impl_ == nullptr || !impl_->ensure_ready_device(errorOut))
+    {
+        if (impl_ == nullptr)
+            errorOut = "CUDA NNUE backend is not ready.";
+        return false;
+    }
+    if (count <= 0)
+        return true;
+
+    ScopedStreamSlot guard(impl_->acquire_stream_slot());
+    StreamSlot&      slot = *guard.slot;
+
+    if (!Impl::ensure_pair(slot.d_compactReqs, slot.h_compactReqs, slot.compactCap, count,
+                           "alloc compactReqs", errorOut))
+        return false;
+    if (outRawNnue != nullptr
+        && !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
+                              "alloc compact outRawNnue", errorOut))
+        return false;
+    if (outScaled != nullptr
+        && !Impl::ensure_pair(slot.d_outScaled, slot.h_outScaled, slot.outScaledCap, count,
+                              "alloc compact outScaled", errorOut))
         return false;
 
-    std::memcpy(outValues, impl_->h_outValues, std::size_t(count) * sizeof(int32_t));
+    std::memcpy(slot.h_compactReqs, positions, std::size_t(count) * sizeof(GpuCompactPosition));
+    if (!check_cuda(cudaMemcpyAsync(slot.d_compactReqs, slot.h_compactReqs,
+                                    std::size_t(count) * sizeof(GpuCompactPosition),
+                                    cudaMemcpyHostToDevice, slot.stream),
+                    "H2D compactReqs", errorOut))
+        return false;
+
+    nnue_compact_eval_kernel<<<count, BLOCK_THREADS, 0, slot.stream>>>(
+      impl_->network_view(), impl_->d_threatLut1, impl_->d_threatLut2, slot.d_compactReqs, count,
+      outRawNnue != nullptr ? slot.d_outValues : nullptr,
+      outScaled != nullptr ? slot.d_outScaled : nullptr);
+    if (!check_cuda(cudaGetLastError(), "nnue_compact_eval_kernel launch", errorOut))
+        return false;
+
+    if (outRawNnue != nullptr
+        && !check_cuda(cudaMemcpyAsync(slot.h_outValues, slot.d_outValues,
+                                       std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                       slot.stream),
+                       "D2H compact outRawNnue", errorOut))
+        return false;
+
+    if (outScaled != nullptr
+        && !check_cuda(cudaMemcpyAsync(slot.h_outScaled, slot.d_outScaled,
+                                       std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                       slot.stream),
+                       "D2H compact outScaled", errorOut))
+        return false;
+
+    if (!check_cuda(cudaStreamSynchronize(slot.stream), "sync compact", errorOut))
+        return false;
+
+    if (outRawNnue != nullptr)
+        std::memcpy(outRawNnue, slot.h_outValues, std::size_t(count) * sizeof(int32_t));
+    if (outScaled != nullptr)
+        std::memcpy(outScaled, slot.h_outScaled, std::size_t(count) * sizeof(int32_t));
+
     return true;
 }
 
@@ -1035,7 +1630,9 @@ GpuPersistentSlot* CudaNnueBackend::persistent_slots() {
 }
 
 int CudaNnueBackend::persistent_slot_count() const {
-    return impl_ != nullptr && impl_->initialized ? PERSISTENT_SLOT_COUNT : 0;
+    return (impl_ != nullptr && impl_->initialized.load(std::memory_order_acquire))
+           ? PERSISTENT_SLOT_COUNT
+           : 0;
 }
 
 bool CudaNnueBackend::launch_persistent_slice(int maxSliceMs, std::string& errorOut) {
@@ -1046,15 +1643,16 @@ bool CudaNnueBackend::launch_persistent_slice(int maxSliceMs, std::string& error
         return false;
     }
 
-    const int clampedMs = std::clamp(maxSliceMs, 1, MAX_PERSISTENT_SLICE_MS);
+    const int sliceMs   = maxSliceMs > 0 ? maxSliceMs : PERSISTENT_SLICE_MS;
+    const int clampedMs = std::clamp(sliceMs, 1, MAX_PERSISTENT_SLICE_MS);
     const int clockKHz  = impl_->info.clockRateKHz > 0 ? impl_->info.clockRateKHz : 1500000;
     const uint64_t maxCycles = static_cast<uint64_t>(clampedMs) * static_cast<uint64_t>(clockKHz);
 
     *impl_->h_stopFlag = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    const int gridBlocks = std::clamp(impl_->info.smCount, 1, PERSISTENT_SLOT_COUNT);
-    nnue_persistent_worker_kernel<<<gridBlocks, BLOCK_THREADS, 0, impl_->persistentStream>>>(
+    nnue_persistent_worker_kernel<<<PERSISTENT_GRID_BLOCKS, BLOCK_THREADS, 0,
+                                    impl_->persistentStream>>>(
       impl_->network_view(), impl_->d_slots, PERSISTENT_SLOT_COUNT, impl_->d_stopFlag, maxCycles);
     if (!check_cuda(cudaGetLastError(), "nnue_persistent_worker_kernel launch", errorOut))
         return false;
@@ -1091,7 +1689,8 @@ std::size_t CudaNnueBackend::vram_network_bytes() const {
 }
 
 bool CudaNnueBackend::is_ready() const {
-    return impl_ != nullptr && impl_->initialized && impl_->networkLoaded;
+    return impl_ != nullptr && impl_->initialized.load(std::memory_order_acquire)
+        && impl_->networkLoaded.load(std::memory_order_acquire);
 }
 
 }  // namespace Stockfish::GPU
