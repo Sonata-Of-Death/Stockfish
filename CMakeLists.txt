@@ -50,6 +50,7 @@ set(STOCKFISH_SOURCES
     src/engine.cpp
     src/score.cpp
     src/memory.cpp
+    src/gpu/gpu_batch_analyzer.cpp
 )
 
 if(STOCKFISH_USE_CUDA)

@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <iosfwd>
 #include <memory>
@@ -30,6 +32,7 @@
 #include <vector>
 
 #include "evaluate.h"
+#include "gpu/gpu_batch_analyzer.h"
 #include "misc.h"
 #include "nnue/network.h"
 #include "nnue/nnue_common.h"
@@ -46,6 +49,61 @@
 namespace Stockfish {
 
 namespace NN = Eval::NNUE;
+
+namespace {
+
+std::vector<std::string> split_shell_args(const std::string& line) {
+    std::vector<std::string> args;
+    std::size_t              i = 0;
+    while (i < line.size())
+    {
+        while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i])))
+            ++i;
+        if (i >= line.size())
+            break;
+        std::string tok;
+        while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i])))
+        {
+            if (line[i] == '"' || line[i] == '\'')
+            {
+                const char q = line[i++];
+                while (i < line.size() && line[i] != q)
+                    tok.push_back(line[i++]);
+                if (i < line.size())
+                    ++i;
+            }
+            else
+                tok.push_back(line[i++]);
+        }
+        args.push_back(std::move(tok));
+    }
+    return args;
+}
+
+bool parse_int_arg(const std::string& text, int& out) {
+    if (text.empty())
+        return false;
+    const char* first = text.data();
+    const char* last  = first + text.size();
+    auto [ptr, ec]    = std::from_chars(first, last, out);
+    return ec == std::errc{} && ptr == last;
+}
+
+#ifdef USE_CUDA
+constexpr auto GpuModeVars = " var hybrid var persistent var batch var cpu";
+
+GPU::GpuMode parse_gpu_mode(const Option& o) {
+    if (o == "persistent")
+        return GPU::GpuMode::Persistent;
+    if (o == "batch")
+        return GPU::GpuMode::Batch;
+    if (o == "cpu")
+        return GPU::GpuMode::Cpu;
+    return GPU::GpuMode::Hybrid;
+}
+#endif
+
+}  // namespace
 
 int MaxThreads = std::max(1024, 4 * int(get_hardware_concurrency()));
 
@@ -140,58 +198,60 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
       }));
 
 #ifdef USE_CUDA
-    std::string gpuInitErr;
-    const bool  gpuAvailable = gpuEvaluator->init(0, gpuInitErr)
-                            && gpuEvaluator->upload_network(*network, gpuInitErr);
-    if (!gpuAvailable)
-        gpuEvaluator->set_enabled(false);
-
-    const int maxDevice = std::max(0, gpuEvaluator->device_count() - 1);
-
-    options.add("UseGPU", Option(gpuAvailable, [this](const Option& o) {
-                    if (gpuEvaluator)
-                        gpuEvaluator->set_enabled(int(o) != 0);
-                    return std::nullopt;
-                }));
-
-    options.add("GPUDevice", Option(0, 0, maxDevice, [this](const Option& o) {
-                    if (!gpuEvaluator)
-                        return std::optional<std::string>{"GPU evaluator unavailable."};
-                    std::string err;
-                    if (!gpuEvaluator->set_device(int(o), err))
-                        return std::optional<std::string>{"GPUDevice error: " + err};
-                    if (!gpuEvaluator->upload_network(*network, err))
-                        return std::optional<std::string>{"GPU network upload error: " + err};
-                    return std::optional<std::string>{std::nullopt};
-                }));
-
-    options.add("GPUMode", Option("hybrid var hybrid var persistent var batch var cpu", "hybrid",
-                                  [this](const Option& o) {
-                            if (gpuEvaluator)
-                            {
-                                if (o == "persistent")
-                                    gpuEvaluator->set_mode(GPU::GpuMode::Persistent);
-                                else if (o == "batch")
-                                    gpuEvaluator->set_mode(GPU::GpuMode::Batch);
-                                else if (o == "cpu")
-                                    gpuEvaluator->set_mode(GPU::GpuMode::Cpu);
-                                else
-                                    gpuEvaluator->set_mode(GPU::GpuMode::Hybrid);
-                            }
-                            return std::nullopt;
-                        }));
-
-    options.add("GPUBatchSize", Option(256, 16, 4096, [this](const Option& o) {
-                    if (gpuEvaluator)
-                        gpuEvaluator->set_batch_size(int(o));
-                    return std::nullopt;
-                }));
+    register_gpu_options();
 #endif
 
     threads.clear();
     threads.ensure_network_replicated();
     resize_threads();
 }
+
+#ifdef USE_CUDA
+// Initializes the CUDA backend on device 0 and uploads the network. On failure
+// (no device, unsupported compute capability, driver error) the evaluator is
+// switched to CPU mode and the reason is kept for gpuinfo.
+bool Engine::init_gpu_backend() {
+    gpuInitError.clear();
+    if (gpuEvaluator->init(0, gpuInitError) && gpuEvaluator->upload_network(*network, gpuInitError))
+        return true;
+
+    gpuEvaluator->set_enabled(false);
+    gpuEvaluator->set_mode(GPU::GpuMode::Cpu);
+    return false;
+}
+
+void Engine::register_gpu_options() {
+    const bool        gpuAvailable = init_gpu_backend();
+    const int         maxDevice    = std::max(0, gpuEvaluator->device_count() - 1);
+    const std::string defaultMode  = gpuAvailable ? "hybrid" : "cpu";
+    const std::string modeCombo    = defaultMode + GpuModeVars;
+
+    options.add("UseGPU", Option(gpuAvailable, [this](const Option& o) {
+                    gpuEvaluator->set_enabled(int(o) != 0);
+                    return std::nullopt;
+                }));
+
+    options.add("GPUDevice", Option(0, 0, maxDevice, [this](const Option& o) {
+                    std::string err;
+                    if (!gpuEvaluator->set_device(int(o), err))
+                        return std::optional<std::string>{"GPUDevice error: " + err};
+                    if (!gpuEvaluator->upload_network(*network, err))
+                        return std::optional<std::string>{"GPU network upload error: " + err};
+                    gpuInitError.clear();
+                    return std::optional<std::string>{std::nullopt};
+                }));
+
+    options.add("GPUMode", Option(modeCombo.c_str(), defaultMode.c_str(), [this](const Option& o) {
+                    gpuEvaluator->set_mode(parse_gpu_mode(o));
+                    return std::nullopt;
+                }));
+
+    options.add("GPUBatchSize", Option(256, 16, 4096, [this](const Option& o) {
+                    gpuEvaluator->set_batch_size(int(o));
+                    return std::nullopt;
+                }));
+}
+#endif
 
 std::variant<u64, PositionSetError>
 Engine::perft(const std::string& fen, Depth depth, bool isChess960) {
@@ -205,12 +265,12 @@ void Engine::go(Search::LimitsType& limits) {
     verify_network();
 
 #ifdef USE_CUDA
-    if (gpuEvaluator)
-        gpuEvaluator->begin_search();
+    gpuEvaluator->begin_search();
 #endif
 
     threads.start_thinking(options, pos, limits);
 }
+
 void Engine::stop() { threads.stop = true; }
 
 void Engine::search_clear() {
@@ -218,6 +278,9 @@ void Engine::search_clear() {
 
     tt.clear(threads);
     threads.clear();
+#ifdef USE_CUDA
+    gpuEvaluator->clear_shared_cache();
+#endif
 
     // TODO: does not work with multiple instances
     Tablebases::init(options["SyzygyPath"]);  // Free mapped files
@@ -248,8 +311,7 @@ void Engine::set_on_verify_network(std::function<void(std::string_view)>&& f) {
 void Engine::wait_for_search_finished() {
     threads.main_thread()->wait_for_search_finished();
 #ifdef USE_CUDA
-    if (gpuEvaluator)
-        gpuEvaluator->end_search();
+    gpuEvaluator->end_search();
 #endif
 }
 
@@ -361,7 +423,8 @@ void Engine::load_network(const std::filesystem::path& file) {
     threads.clear();
     threads.ensure_network_replicated();
 #ifdef USE_CUDA
-    if (gpuEvaluator && gpuEvaluator->is_available())
+    gpuEvaluator->clear_shared_cache();
+    if (gpuEvaluator->is_available())
     {
         std::string err;
         gpuEvaluator->upload_network(*network, err);
@@ -386,23 +449,49 @@ void Engine::trace_eval() const {
 
 std::string Engine::gpu_info_string() const {
 #ifdef USE_CUDA
-    if (gpuEvaluator)
-        return gpuEvaluator->format_gpu_info();
-    return "GPU support: unavailable";
+    const std::string info = gpuEvaluator->format_gpu_info();
+    return gpuInitError.empty() ? info : info + "\nGPU init error: " + gpuInitError;
 #else
-    return "GPU support: disabled (built without CUDA)\n";
+    return "GPU support: disabled (built without CUDA)";
 #endif
 }
 
 std::string Engine::run_gpu_benchmark() const {
 #ifdef USE_CUDA
+    if (!gpuEvaluator->is_available())
+        return "GPU benchmark skipped: no usable CUDA device (CPU fallback active)";
     verify_network();
-    if (gpuEvaluator)
-        return gpuEvaluator->run_gpu_benchmark(*network);
-    return "GPU support: unavailable";
+    return gpuEvaluator->run_gpu_benchmark(*network);
 #else
-    return "GPU support: disabled (built without CUDA)\n";
+    return "GPU support: disabled (built without CUDA)";
 #endif
+}
+
+std::string Engine::run_batch_analyze(const std::string& argsLine) const {
+    const auto args = split_shell_args(argsLine);
+    if (args.size() < 2 || args.size() > 6)
+        return "[ERROR] Usage: batch_analyze <gpu|cpu|cpu-fresh> <games_file> [ply0|ply1] [threads] [batch_size] [out_json]";
+
+    GPU::BatchAnalyzeOptions opts;
+    opts.mode      = args[0];
+    opts.gamesFile = args[1];
+    if (args.size() >= 3)
+        opts.level = args[2];
+    if (args.size() >= 4 && !parse_int_arg(args[3], opts.threads))
+        return "[ERROR] Invalid threads count: " + args[3];
+    if (args.size() >= 5 && !parse_int_arg(args[4], opts.batchSize))
+        return "[ERROR] Invalid batch size: " + args[4];
+    if (args.size() >= 6)
+        opts.outJsonPath = args[5];
+
+    verify_network();
+
+    GPU::GpuEvaluator* gpuPtr = nullptr;
+#ifdef USE_CUDA
+    gpuPtr = gpuEvaluator.get();
+#endif
+    const GPU::BatchAnalyzeResult res = GPU::run_batch_analyze(opts, *network, gpuPtr);
+    return GPU::format_batch_analyze_summary(res);
 }
 
 const OptionsMap& Engine::get_options() const { return options; }

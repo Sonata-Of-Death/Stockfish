@@ -81,7 +81,7 @@ SRCS = attacks.cpp benchmark.cpp bitboard.cpp evaluate.cpp main.cpp \
 	search.cpp thread.cpp timeman.cpp tt.cpp uci.cpp ucioption.cpp tune.cpp syzygy/tbprobe.cpp \
 	nnue/nnue_accumulator.cpp nnue/nnue_misc.cpp nnue/network.cpp \
 	nnue/features/k32h3.cpp nnue/features/full_threats.cpp nnue/features/pp_3wide.cpp \
-	engine.cpp score.cpp memory.cpp
+	engine.cpp score.cpp memory.cpp gpu/gpu_batch_analyzer.cpp
 
 OTHER_SRCS = universal/entry_x86.cpp universal/entry_arm64.cpp universal/entry_riscv64.cpp universal/nnue_embed.cpp
 
@@ -91,11 +91,12 @@ HEADERS = attacks.h benchmark.h bitboard.h evaluate.h misc.h movegen.h movepick.
 		nnue/layers/clipped_relu.h nnue/layers/sqr_clipped_relu.h nnue/nnue_accumulator.h \
 		nnue/nnue_architecture.h nnue/nnue_common.h nnue/nnue_feature_transformer.h nnue/simd.h \
 		nnue/nnz_helper.h position.h search.h syzygy/tbprobe.h thread.h thread_native.h timeman.h \
-		tt.h tune.h types.h uci.h ucioption.h perft.h nnue/network.h engine.h score.h numa.h memory.h shm.h shm_unix.h
+		tt.h tune.h types.h uci.h ucioption.h perft.h nnue/network.h engine.h score.h numa.h memory.h shm.h shm_unix.h \
+		gpu/cuda_common.h gpu/cuda_nnue.h gpu/gpu_batch_analyzer.h gpu/gpu_eval_cache.h gpu/gpu_evaluator.h
 
 OBJS = $(notdir $(SRCS:.cpp=.o))
 
-SOURCE_DIRS = syzygy nnue nnue/features
+SOURCE_DIRS = syzygy nnue nnue/features gpu
 
 ### ==========================================================================
 ### Section 2. High-level Configuration
@@ -907,7 +908,6 @@ endif
 ifeq ($(cuda),yes)
 	SRCS += gpu/gpu_evaluator.cpp
 	OBJS += cuda_nnue.o
-	SOURCE_DIRS += gpu
 	CXXFLAGS += -DUSE_CUDA
 	LDFLAGS += -lcudart
 	NVCC ?= nvcc

@@ -115,6 +115,7 @@ class Engine {
 
     std::string gpu_info_string() const;
     std::string run_gpu_benchmark() const;
+    std::string run_batch_analyze(const std::string& argsLine) const;
 
     const OptionsMap& get_options() const;
     OptionsMap&       get_options();
@@ -131,6 +132,11 @@ class Engine {
     std::string                          thread_binding_information_as_string() const;
 
    private:
+#ifdef USE_CUDA
+    bool init_gpu_backend();
+    void register_gpu_options();
+#endif
+
     const std::filesystem::path binaryDirectory;
 
     NumaReplicationContext numaContext;
@@ -149,6 +155,10 @@ class Engine {
     Search::SearchManager::UpdateContext  updateContext;
     std::function<void(std::string_view)> onVerifyNetwork;
     std::map<NumaIndex, SharedHistories>  sharedHists;
+
+#ifdef USE_CUDA
+    std::string gpuInitError;
+#endif
 };
 
 }  // namespace Stockfish

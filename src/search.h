@@ -43,7 +43,6 @@
 
 #ifdef USE_CUDA
     #include "gpu/cuda_common.h"
-    #include "gpu/gpu_eval_cache.h"
 #endif
 
 namespace Stockfish {
@@ -433,7 +432,6 @@ class Worker {
 
 #ifdef USE_CUDA
     GPU::GpuEvaluator*              gpuEvaluator = nullptr;
-    GPU::GpuEvalCache               gpuEvalCache;
     std::vector<GPU::GpuDeltaChild> gpuDeltaChildren;
 #endif
 
