@@ -39,6 +39,7 @@ inline constexpr int MAX_DELTA_THREAT     = 256;
 
 inline constexpr int PERSISTENT_SLOT_COUNT   = 64;
 inline constexpr int MAX_PERSISTENT_SLICE_MS = 150;
+inline constexpr int CUDA_STREAM_POOL_SIZE   = 16;
 
 enum class GpuMode : int {
     Cpu        = 0,
@@ -85,6 +86,18 @@ struct alignas(16) GpuDeltaChild {
     uint8_t  stm;
     int32_t  bucket;
 };
+
+struct alignas(16) GpuCompactPosition {
+    uint8_t  board[64];
+    uint8_t  ksq[2];
+    uint8_t  stm;
+    uint8_t  rule50;
+    int16_t  bucket;
+    int16_t  material;
+    uint64_t reserved;
+};
+
+static_assert(sizeof(GpuCompactPosition) == 80, "GpuCompactPosition must be 80 bytes");
 
 enum PersistentSlotState : uint32_t {
     SLOT_EMPTY = 0,

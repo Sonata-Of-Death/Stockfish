@@ -61,6 +61,9 @@ class FullThreats {
     static IndexType
     make_index(Color perspective, Piece attkr, Square from, Square to, Piece attkd, Square ksq);
 
+    static void copy_luts(u32 outLut1[PIECE_NB][PIECE_NB][2],
+                          u16 outLut2[PIECE_TYPE_NB][SQUARE_NB][SQUARE_NB]);
+
     // Get a list of indices for active features
     static void append_active_indices(Color perspective, const Position& pos, IndexList& active);
 

@@ -31,6 +31,7 @@
 #include "../types.h"
 #include "cuda_common.h"
 #include "cuda_nnue.h"
+#include "gpu_eval_cache.h"
 
 namespace Stockfish {
 class Position;
@@ -42,7 +43,8 @@ class Network;
 namespace Stockfish::GPU {
 
 // High-level GPU NNUE evaluation service managing CUDA device lifecycle,
-// WDDM-safe persistent search slices, batched evaluation, and telemetry.
+// WDDM-safe persistent search slices, lock-free multi-stream batched evaluation,
+// shared lock-free eval cache, and telemetry.
 class GpuEvaluator {
    public:
     GpuEvaluator();
@@ -72,6 +74,15 @@ class GpuEvaluator {
       int                                                          count,
       Value*                                                       outRawNnue);
 
+    bool evaluate_batch_compact(const GpuCompactPosition* positions,
+                                int                       count,
+                                Value*                    outRawNnue,
+                                Value*                    outScaled);
+
+    static void pack_compact_position(const Position&            pos,
+                                      const Eval::NNUE::Network& net,
+                                      GpuCompactPosition&        out);
+
     static bool extract_full_request(const Position&            pos,
                                      const Eval::NNUE::Network& net,
                                      GpuFullRequest&            out);
@@ -81,8 +92,12 @@ class GpuEvaluator {
                                     const Eval::NNUE::Network& net,
                                     GpuDeltaChild&             out);
 
+    bool probe_shared_cache(Key key, Value& outRawNnue) const;
+    void store_shared_cache(Key key, Value rawNnue);
+    void clear_shared_cache();
+
     std::string format_gpu_info() const;
-    std::string run_gpu_benchmark(const Eval::NNUE::Network& net) const;
+    std::string run_gpu_benchmark(const Eval::NNUE::Network& net);
 
     bool    is_available() const;
     bool    is_enabled() const;
@@ -114,12 +129,14 @@ class GpuEvaluator {
 
     mutable CudaNnueBackend backend_;
     mutable std::mutex      lifecycleMutex_;
-    mutable std::mutex      batchMutex_;
+    mutable std::mutex      driverMutex_;
 
-    int                   deviceId_  = 0;
-    std::atomic<GpuMode>  mode_{GpuMode::Hybrid};
-    std::atomic<bool>     enabled_{true};
-    std::atomic<int>      batchSize_{256};
+    GpuSharedEvalCache      sharedCache_;
+
+    int                  deviceId_ = 0;
+    std::atomic<GpuMode> mode_{GpuMode::Hybrid};
+    std::atomic<bool>    enabled_{true};
+    std::atomic<int>     batchSize_{256};
 
     std::thread             driverThread_;
     std::condition_variable driverCv_;

@@ -92,6 +92,12 @@ class CudaNnueBackend {
                           int32_t*             outValues,
                           std::string&         errorOut);
 
+    bool eval_batch_compact(const GpuCompactPosition* positions,
+                            int                       count,
+                            int32_t*                  outRawNnue,
+                            int32_t*                  outScaled,
+                            std::string&              errorOut);
+
     GpuPersistentSlot* persistent_slots();
     int                persistent_slot_count() const;
 
