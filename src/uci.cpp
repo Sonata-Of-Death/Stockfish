@@ -167,6 +167,13 @@ void UCIEngine::loop() {
             const std::string benchReport = engine.run_gpu_benchmark();
             sync_cout << benchReport << sync_endl;
         }
+        else if (token == "batch_analyze")
+        {
+            std::string restOfLine;
+            std::getline(is, restOfLine);
+            const std::string summary = engine.run_batch_analyze(restOfLine);
+            sync_cout << summary << sync_endl;
+        }
         else if (token == "export_net")
         {
             std::optional<std::filesystem::path> file;

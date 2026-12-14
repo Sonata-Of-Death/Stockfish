@@ -782,9 +782,6 @@ void Search::Worker::clear() {
             h.fill(5);
 
     refreshTable.clear(network[numaAccessToken]);
-#ifdef USE_CUDA
-    gpuEvalCache.clear();
-#endif
 }
 
 
@@ -1195,8 +1192,8 @@ moves_loop:  // When in check, search starts here
         return probCutBeta;
 
 #ifdef USE_CUDA
-    if (depth >= 3 && !ss->inCheck && gpuEvaluator && gpuEvaluator->is_hybrid_active()
-        && gpuEvaluator->mode() != GPU::GpuMode::Persistent)
+    if (((PvNode && depth >= 4) || (!cutNode && depth >= 6)) && !ss->inCheck && gpuEvaluator
+        && gpuEvaluator->is_hybrid_active() && gpuEvaluator->mode() != GPU::GpuMode::Persistent)
         prefetch_siblings_gpu(pos);
 #endif
 
@@ -2003,7 +2000,7 @@ Value Search::Worker::evaluate(const Position& pos) {
         else if (gpuEvaluator->is_hybrid_active())
         {
             Value rawNnue = VALUE_ZERO;
-            if (gpuEvalCache.probe(pos.key(), rawNnue))
+            if (gpuEvaluator->probe_shared_cache(pos.key(), rawNnue))
             {
                 gpuEvaluator->record_cache_hit();
                 return Eval::scale_evaluation(rawNnue, pos);
@@ -2016,17 +2013,22 @@ Value Search::Worker::evaluate(const Position& pos) {
 }
 
 #ifdef USE_CUDA
+// Batches the non-check children of a high-value interior node into a single
+// parent-delta GPU wave and stores their raw NNUE values in the shared cache.
 void Search::Worker::prefetch_siblings_gpu(Position& pos) {
+    constexpr int MaxPrefetchChildren = 64;
+    constexpr int MinPrefetchChildren = 12;
+
     const auto& latestAcc = accumulatorStack.latest();
     if (!latestAcc.computed[WHITE] || !latestAcc.computed[BLACK])
         return;
 
-    const int maxBatch = std::min(64, gpuEvaluator->batch_size());
-    if (maxBatch < 8)
+    const int maxBatch = std::min(MaxPrefetchChildren, gpuEvaluator->batch_size());
+    if (maxBatch < MinPrefetchChildren)
         return;
 
-    std::array<Key, 64> childKeys{};
-    int                 count = 0;
+    std::array<Key, MaxPrefetchChildren> childKeys{};
+    int                                  count = 0;
 
     for (const Move m : MoveList<ALL>(pos))
     {
@@ -2041,7 +2043,7 @@ void Search::Worker::prefetch_siblings_gpu(Position& pos) {
         pos.do_move(m, givesCheck, dirties, nullptr);
 
         Value cached = VALUE_ZERO;
-        if (!gpuEvalCache.probe(pos.key(), cached)
+        if (!gpuEvaluator->probe_shared_cache(pos.key(), cached)
             && GPU::GpuEvaluator::extract_delta_child(pos, dirties, network[numaAccessToken],
                                                       gpuDeltaChildren[count]))
         {
@@ -2051,15 +2053,15 @@ void Search::Worker::prefetch_siblings_gpu(Position& pos) {
         pos.undo_move(m);
     }
 
-    if (count < 8)
+    if (count < MinPrefetchChildren)
         return;
 
-    std::array<Value, 64> outVals{};
+    std::array<Value, MaxPrefetchChildren> outVals{};
     if (gpuEvaluator->evaluate_delta_batch(latestAcc.accumulation, gpuDeltaChildren.data(), count,
                                            outVals.data()))
     {
         for (int i = 0; i < count; ++i)
-            gpuEvalCache.store(childKeys[i], outVals[i]);
+            gpuEvaluator->store_shared_cache(childKeys[i], outVals[i]);
     }
 }
 #endif
