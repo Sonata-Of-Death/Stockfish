@@ -37,8 +37,9 @@ Glaurung 2.1 that analyzes chess positions and computes the optimal moves.
 This fork ([Sonata-Of-Death/Stockfish](https://github.com/Sonata-Of-Death/Stockfish))
 adds **NVIDIA CUDA GPU-accelerated NNUE evaluation** for Stockfish's
 `K32H3 + FullThreats + PP_3Wide` NNUE architecture (`L1=1024`, `L2=32`, `L3=32`,
-`192` LayerStacks) with **bit-exact parity (`0` error vs CPU)** across all
-evaluation and search paths.
+`192` LayerStacks) with **bit-exact parity (`0` error vs CPU)**, specialized for
+**high-throughput multi-game bulk analysis (`batch_analyze`)** with **automatic
+CPU fallback** when no `sm_61+` CUDA device is available.
 
 Stockfish **does not include a graphical user interface** (GUI) that is required
 to display a chessboard and to make it easy to input moves. These GUIs are
@@ -65,16 +66,33 @@ quantized integer NNUE arithmetic in CUDA C++ without host SIMD dependencies:
   * **Full GPU FeatureTransformer + MLP (`nnue_full_eval_kernel`)**: 128-thread
     block evaluation accumulating PSQ, threat, and pawn-pair weights directly from
     VRAM into shared memory followed by pairwise clamping and warp-0 MLP inference.
+  * **Compact On-GPU NNUE Kernel (`nnue_compact_eval_kernel`)**: takes an
+    80-byte `GpuCompactPosition` struct from host workers, constructs bitboards
+    via `__ballot_sync` across 64 square-mapped threads, extracts `K32H3`,
+    `PP_3Wide`, and `FullThreats` features directly on the GPU, accumulates both
+    perspectives with vectorized 128-bit `int4` (`LDG.E.128`) loads, and runs
+    warp `__dp4a` MLP + `scale_evaluation`.
+  * **Multi-Game Bulk Analyzer (`src/gpu/gpu_batch_analyzer.cpp`)**: drives
+    16 CPU threads to replay/generate legal moves from PGN/UCI game suites and
+    dispatch `8192`-position batches across a lock-free **16-stream CUDA pool**
+    (`CUDA_STREAM_POOL_SIZE = 16`) for `ply0` static and `ply1` tactical
+    blunder/ACPL analysis.
   * **Parent-Delta Batched Sibling Prefetching (`nnue_delta_batch_kernel`)**:
-    in `hybrid` and `batch` search modes, eligible interior nodes (`depth >= 3`,
-    not in check) collect non-check legal children and evaluate delta updates from
-    the parent accumulator in a single GPU wave, storing raw NNUE scores in a
-    per-worker direct-mapped 4096-entry Zobrist cache (`GpuEvalCache`).
+    in `hybrid` and `batch` search modes, high-value interior nodes
+    (`(PvNode && depth >= 4) || (!cutNode && depth >= 6)` with `>= 12`
+    non-refresh children) evaluate delta updates from the parent accumulator in
+    one GPU wave and store raw NNUE scores in a lock-free 131,072-entry shared
+    atomic Zobrist cache (`GpuSharedEvalCache`).
   * **WDDM-TDR-Safe Time-Sliced Persistent Kernel (`nnue_persistent_worker_kernel`)**:
-    in `persistent` mode, `GpuEvaluator` drives bounded `120 ms` slices (`<= 150 ms`
-    limit) over pinned zero-copy host ring-buffer slots (`cudaHostAllocMapped`)
-    while a search is active, disarming automatically when idle so idle Stockfish
-    consumes 0% GPU.
+    in `persistent` mode, `GpuEvaluator` runs `16` parallel CUDA blocks across
+    bounded `120 ms` slices (`<= 150 ms` limit) over pinned zero-copy host
+    ring-buffer slots (`cudaHostAllocMapped`) while a search is active,
+    disarming automatically when idle so idle Stockfish consumes 0% GPU.
+  * **Automatic CPU Fallback**: gracefully handles missing CUDA drivers,
+    `CUDA_VISIBLE_DEVICES=-1`, and GPUs older than `sm_61` (required for
+    `__dp4a`), clearing `cudaGetLastError()`, switching `UseGPU=false` /
+    `GPUMode=cpu`, and falling back to 16-thread CPU in `eval`, `go`, `bench`,
+    and `batch_analyze`.
 
 ## Files
 
@@ -188,31 +206,44 @@ the [UCI commands][wiki-uci-link] supported by Stockfish.
 | `GPUMode` | combo | `hybrid` | Evaluation mode: `hybrid`, `persistent`, `batch`, or `cpu`. |
 | `GPUBatchSize` | spin | `256` | Maximum child batch size (`16 .. 4096`) for GPU delta prefetch waves. |
 
-  * `hybrid`: CPU incremental search evaluation backed by per-worker parent-delta
-    GPU sibling prefetch waves (`nnue_delta_batch_kernel`) and a 4096-entry
-    Zobrist cache (`GpuEvalCache`).
+  * `hybrid`: CPU incremental search evaluation backed by parent-delta GPU
+    sibling prefetch waves (`nnue_delta_batch_kernel`) and a lock-free
+    131,072-entry shared Zobrist cache (`GpuSharedEvalCache`).
   * `persistent`: Evaluates every `Search::Worker::evaluate` call on GPU via the
-    time-sliced persistent worker (`GpuEvaluator::evaluate_single_gpu`).
-  * `batch`: Batched delta sibling prefetching with Zobrist cache lookup.
+    16-block time-sliced persistent worker (`GpuEvaluator::evaluate_single_gpu`).
+  * `batch`: Batched delta sibling prefetching with `GpuSharedEvalCache` lookup.
   * `cpu`: Disables GPU evaluation paths while keeping the engine ready.
 
 ### Custom UCI / CLI Commands
 
+  * `batch_analyze <gpu|cpu|cpu-fresh> <games_file> [ply0|ply1] [threads] [batch_size] [out_json]`:
+    Analyzes thousands of games from a `<game_id>\t<uci_moves>` file in bulk
+    (`ply0` static eval or `ply1` full legal-reply blunder/mistake/inaccuracy/ACPL
+    analysis with 64-bit evaluation checksum). Automatically falls back to CPU
+    when no usable CUDA GPU is available.
   * `gpuinfo`: Prints detected CUDA devices, compute capability, SM count, VRAM
     usage, network VRAM footprint, active `GPUMode`, and runtime telemetry counters.
   * `gpubench`: Runs a bit-exact CPU-vs-GPU verification check across MLP, FULL,
-    and DELTA kernels and measures batched NNUE throughput and latency.
+    DELTA, and Compact kernels and measures batched NNUE throughput and latency.
   * `compiler`: Reports compiler details and includes `CUDA` in `Compilation settings`
     when built with `USE_CUDA`.
 
-### Automated GPU Verification Suite
+### Automated GPU Verification & Multi-Game Benchmarks
 
 Run the end-to-end verification suite (UCI options, `compiler`, `gpuinfo`,
-`gpubench` accuracy, mode switching, `eval` parity, Chess960, and 16-thread
-search stress tests):
+`gpubench` accuracy, mode switching, `eval` parity, `batch_analyze` parity,
+Chess960, 16-thread search stress tests, and `CUDA_VISIBLE_DEVICES=-1` fallback):
 
 ```bash
 python tests/gpu_verify.py build/stockfish.exe
+```
+
+Run the full multi-game PGN benchmark suite (converts PGN games, benchmarks
+`ply0` and `ply1` GPU vs CPU incremental vs CPU-fresh vs Official Stockfish,
+verifies No-GPU fallback, and generates PNG charts + report):
+
+```bash
+python tests/benchmark_2218_games.py --pgn-dir "<path-to-pgn-folder>"
 ```
 
 ## Hardware Verification and Benchmarks
@@ -222,31 +253,59 @@ CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
 
 ### Bit-Exact Parity vs CPU
 
-  * `gpubench` accuracy (`12` diverse FENs, `44` legal delta children):
-    `mlp_max_err=0`, `full_max_err=0`, `delta_max_err=0`.
+  * `gpubench` accuracy (`18` diverse FENs, `44` legal delta children):
+    `mlp_max_err=0`, `full_max_err=0`, `delta_max_err=0`,
+    `compact_max_err=0 (raw=0, scaled=0)`.
   * `bench 16 1 12` node-count parity: **`1,539,078` nodes** identically across
-    CUDA `cpu` mode, CUDA `hybrid` mode, CUDA `persistent` mode, and CPU-only build.
-  * `eval` on `startpos`: identical `+206` internal units (`+0.73` white NNUE,
-    `+0.92` white final) across `cpu`, `hybrid`, `persistent`, and `batch`.
+    CUDA `hybrid` (`511,151 nps`), CUDA `cpu` (`780,465 nps`),
+    `CUDA_VISIBLE_DEVICES=-1` fallback (`784,843 nps`), and CPU-only build
+    (`773,794 nps`).
+  * `eval` parity: identical `+206` (`startpos`), `-561` (`kiwipete`), and
+    `+14` (`endgame`) internal units across `hybrid`, `persistent`, `cpu`,
+    `CUDA_VISIBLE_DEVICES=-1`, and `build-cpu`.
 
-### Batched NNUE Throughput (`build/stockfish.exe gpubench`)
+### Batched NNUE Kernel Throughput (`build/stockfish.exe gpubench`)
 
 | Batch Size | Kernel(s) | Throughput (MEval/s) | Average Latency (us) |
 | :--- | :--- | :--- | :--- |
-| `64` | MLP / FULL | `0.81` / `0.75` | `78.59` / `85.49` |
-| `256` | MLP / FULL | `2.52` / `1.65` | `101.41` / `154.71` |
-| `1024` | MLP / FULL | `4.57` / `2.43` | `224.19` / `421.97` |
-| `4096` | MLP / FULL | `7.32` / `3.71` | `559.76` / `1105.46` |
-| `256` | Parent-Delta | `1.14` | `225.11` |
+| `64` | MLP / FULL / Compact | `0.55` / `0.55` / `0.62` | `115.85` / `116.28` / `103.77` |
+| `256` | MLP / FULL / Compact | `1.83` / `1.57` / `2.05` | `139.63` / `162.61` / `124.74` |
+| `1024` | MLP / FULL / Compact | `3.91` / `2.44` / `4.61` | `261.94` / `419.99` / `222.03` |
+| `4096` | MLP / FULL / Compact | `6.90` / `3.56` / `5.97` | `593.31` / `1150.26` / `685.88` |
+| `8192` | Compact | `5.71` | `1434.25` |
+| `256` | Parent-Delta | `1.34` | `191.02` |
 
-### Multi-Threaded GPU Execution (`Threads=16`)
+### All-2,191-Game Bulk Analysis (`batch_analyze` on 2,218 PGN Files)
 
-  * `bench 64 16 12` (`GPUMode=hybrid`): `20,730,201` nodes searched (`37,006 ms`,
-    `560,184 nps`), active GPU compute and VRAM allocation verified via `nvidia-smi`
-    with zero WDDM TDR resets.
-  * `Threads=16`, `GPUMode=persistent`, `go depth 12`: `432,916` nodes
-    (`818,366 nps`, `529 ms`, `bestmove e2e4 ponder e7e6`) with clean GPU worker
-    disarm on completion.
+Evaluated `2,191` valid Standard games (`136,698` total plies; `125,812` static
+evals in `ply0`; `4,256,595` legal child evals in `ply1`):
+
+| Level & Configuration | Elapsed | Throughput | Speedup (GPU vs Config) | Checksum |
+| :--- | ---: | ---: | ---: | :--- |
+| `ply0` — RTX 5050 GPU (`16T`, `B8192`) | **`32.50 ms`** | `3.87 MEval/s` (`67,423 games/s`) | `1.00x` | `0x86ac533cf15f6be9` |
+| `ply0` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, `16T`) | `63.83 ms` | `1.97 MEval/s` | `1.96x` | `0x86ac533cf15f6be9` |
+| `ply0` — 16T CPU Incremental | `64.64 ms` | `1.95 MEval/s` | `1.99x` | `0x86ac533cf15f6be9` |
+| `ply0` — 1T CPU Incremental | `464.24 ms` | `0.27 MEval/s` | `14.29x` | `0x86ac533cf15f6be9` |
+| `ply0` — 16T CPU Fresh-Position | `13,255.51 ms` | `0.0095 MEval/s` | `407.91x` | `0x86ac533cf15f6be9` |
+| `ply1` — RTX 5050 GPU (`16T`, `B8192`, `530` batches) | **`667.55 ms`** | `6.38 MEval/s` (`3,282 games/s`) | `1.00x` | `0x00ec386360117f09` |
+| `ply1` — 16T CPU Incremental | `965.28 ms` | `4.41 MEval/s` | `1.45x` | `0x00ec386360117f09` |
+| `ply1` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, `16T`) | `991.40 ms` | `4.29 MEval/s` | `1.49x` | `0x00ec386360117f09` |
+| `ply1` — Native CPU-Only Build (`CUDA=OFF`, `16T`) | `1,025.40 ms` | `4.15 MEval/s` | `1.54x` | `0x00ec386360117f09` |
+| `ply1` — Official SF19 (`100g` via 16 UCI pipes, `depth 1`) | `1,627.94 ms` (`~35.67 s` extrap.) | — | `~53.4x` | (`nn-1a298aa575a0`) |
+| `ply1` — 16T CPU Fresh-Position | `402,746.39 ms` | `0.0106 MEval/s` | `603.32x` | `0x00ec386360117f09` |
+
+Across all `2,191` games in `ply1`, GPU, CPU incremental, CPU fresh-position,
+`CUDA_VISIBLE_DEVICES=-1` fallback, and CPU-only build produced identical
+tactical counts (`57,239` blunders, `15,331` mistakes, `11,205` inaccuracies,
+`50,696,706` total CPL, `370.8665` ACPL) while RTX 5050 reached `100.0%` peak
+GPU utilization (`39.09%` average, `2,514 MiB` peak VRAM) via `nvidia-smi`.
+
+### Automated Verification (`tests/gpu_verify.py`)
+
+  * `13/13` checks passing (`[PASS]`), including `CUDA_VISIBLE_DEVICES=-1`
+    fallback (`Active GPU ready: no (CPU fallback active)`, `UseGPU=false`,
+    `GPUMode=cpu`, exact `1,539,078` `bench` parity, and `batch_analyze gpu`
+    falling back to CPU seamlessly).
 
 ## Terms of use
 
