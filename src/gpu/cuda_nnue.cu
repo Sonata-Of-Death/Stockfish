@@ -41,6 +41,8 @@ constexpr int MLP_WARPS_PER_BLOCK    = 8;
 constexpr int BLOCK_THREADS          = 128;
 constexpr int PERSISTENT_GRID_BLOCKS = CUDA_STREAM_POOL_SIZE;
 constexpr int PERSISTENT_SLICE_MS    = 120;
+constexpr int PIPELINE_STAGES        = 2;
+constexpr int PIPELINE_MIN_COUNT     = 1024;
 
 constexpr uint32_t COMPACT_THREAT_DIMS = 59808u;
 constexpr uint32_t COMPACT_PP_BASE     = 59808u;
@@ -817,70 +819,55 @@ __global__ void nnue_compact_eval_kernel(DeviceNetworkView         net,
 
 }  // namespace
 
+template<typename T>
+struct StageBuffer {
+    T*  dPtr = nullptr;
+    T*  hPtr = nullptr;
+    int cap  = 0;
+
+    void release() {
+        free_device(dPtr);
+        free_host_pinned(hPtr);
+        cap = 0;
+    }
+};
+
 struct StreamSlot {
     std::atomic<bool> inUse{false};
-    cudaStream_t      stream = nullptr;
+    cudaStream_t      streams[PIPELINE_STAGES] = {nullptr, nullptr};
 
-    GpuMlpRequest*    d_mlpReqs   = nullptr;
-    GpuMlpRequest*    h_mlpReqs   = nullptr;
-    int               mlpCap      = 0;
+    StageBuffer<GpuMlpRequest>      mlp[PIPELINE_STAGES]{};
+    StageBuffer<GpuFullRequest>     full[PIPELINE_STAGES]{};
+    StageBuffer<GpuCompactPosition> compact[PIPELINE_STAGES]{};
+    StageBuffer<int32_t>            outValues[PIPELINE_STAGES]{};
+    StageBuffer<int32_t>            outScaled[PIPELINE_STAGES]{};
 
-    GpuFullRequest*   d_fullReqs  = nullptr;
-    GpuFullRequest*   h_fullReqs  = nullptr;
-    int               fullCap     = 0;
-
-    int16_t*          d_parentAcc = nullptr;
-    int16_t*          h_parentAcc = nullptr;
-    GpuDeltaChild*    d_deltaReqs = nullptr;
-    GpuDeltaChild*    h_deltaReqs = nullptr;
-    int               deltaCap    = 0;
-
-    int32_t*          d_outValues = nullptr;
-    int32_t*          h_outValues = nullptr;
-    int               outCap      = 0;
-
-    GpuCompactPosition* d_compactReqs = nullptr;
-    GpuCompactPosition* h_compactReqs = nullptr;
-    int                 compactCap    = 0;
-
-    int32_t*          d_outScaled   = nullptr;
-    int32_t*          h_outScaled   = nullptr;
-    int               outScaledCap  = 0;
+    int16_t*       d_parentAcc = nullptr;
+    int16_t*       h_parentAcc = nullptr;
+    GpuDeltaChild* d_deltaReqs = nullptr;
+    GpuDeltaChild* h_deltaReqs = nullptr;
+    int            deltaCap    = 0;
 
     void release_resources() {
-        if (stream != nullptr)
+        for (int s = 0; s < PIPELINE_STAGES; ++s)
         {
-            cudaStreamSynchronize(stream);
-            cudaStreamDestroy(stream);
-            stream = nullptr;
+            if (streams[s] != nullptr)
+            {
+                cudaStreamSynchronize(streams[s]);
+                cudaStreamDestroy(streams[s]);
+                streams[s] = nullptr;
+            }
+            mlp[s].release();
+            full[s].release();
+            compact[s].release();
+            outValues[s].release();
+            outScaled[s].release();
         }
-        free_device(d_mlpReqs);
-        free_host_pinned(h_mlpReqs);
-        mlpCap = 0;
-
-        free_device(d_fullReqs);
-        free_host_pinned(h_fullReqs);
-        fullCap = 0;
-
         free_device(d_parentAcc);
         free_host_pinned(h_parentAcc);
-
         free_device(d_deltaReqs);
         free_host_pinned(h_deltaReqs);
         deltaCap = 0;
-
-        free_device(d_outValues);
-        free_host_pinned(h_outValues);
-        outCap = 0;
-
-        free_device(d_compactReqs);
-        free_host_pinned(h_compactReqs);
-        compactCap = 0;
-
-        free_device(d_outScaled);
-        free_host_pinned(h_outScaled);
-        outScaledCap = 0;
-
         inUse.store(false, std::memory_order_release);
     }
 };
@@ -1009,21 +996,53 @@ struct CudaNnueBackend::Impl {
         return check_cuda(cudaSetDevice(info.deviceId), "cudaSetDevice", errorOut);
     }
 
+    template<typename T>
+    static bool ensure_stage(StageBuffer<T>& buf,
+                             int             needed,
+                             const char*     label,
+                             std::string&    errorOut) {
+        return ensure_pair(buf.dPtr, buf.hPtr, buf.cap, needed, label, errorOut);
+    }
+
+    static int pipeline_chunk_size(int count) {
+        if (count < PIPELINE_MIN_COUNT)
+            return count;
+        return std::max(512, (count + 3) / 4);
+    }
+
+    static bool drain_stage(StreamSlot&  slot,
+                            int          stage,
+                            int          offset,
+                            int          cnt,
+                            int32_t*     outValues,
+                            int32_t*     outScaled,
+                            const char*  syncLabel,
+                            std::string& errorOut) {
+        if (cnt <= 0)
+            return true;
+        if (!check_cuda(cudaStreamSynchronize(slot.streams[stage]), syncLabel, errorOut))
+            return false;
+        if (outValues != nullptr)
+            std::memcpy(outValues + offset, slot.outValues[stage].hPtr,
+                        std::size_t(cnt) * sizeof(int32_t));
+        if (outScaled != nullptr)
+            std::memcpy(outScaled + offset, slot.outScaled[stage].hPtr,
+                        std::size_t(cnt) * sizeof(int32_t));
+        return true;
+    }
+
     static bool finish_batch(StreamSlot&  slot,
                              int          count,
                              int32_t*     outValues,
                              const char*  d2hLabel,
                              const char*  syncLabel,
                              std::string& errorOut) {
-        if (!check_cuda(cudaMemcpyAsync(slot.h_outValues, slot.d_outValues,
+        if (!check_cuda(cudaMemcpyAsync(slot.outValues[0].hPtr, slot.outValues[0].dPtr,
                                         std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                        slot.stream),
-                        d2hLabel, errorOut)
-            || !check_cuda(cudaStreamSynchronize(slot.stream), syncLabel, errorOut))
+                                        slot.streams[0]),
+                        d2hLabel, errorOut))
             return false;
-
-        std::memcpy(outValues, slot.h_outValues, std::size_t(count) * sizeof(int32_t));
-        return true;
+        return drain_stage(slot, 0, 0, count, outValues, nullptr, syncLabel, errorOut);
     }
 };
 
@@ -1155,8 +1174,17 @@ bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
 
     for (auto& slot : impl_->streamSlots)
     {
-        if (!check_cuda(cudaStreamCreateWithFlags(&slot.stream, cudaStreamNonBlocking),
-                        "cudaStreamCreate pool slot", errorOut)
+        bool streamsOk = true;
+        for (int s = 0; s < PIPELINE_STAGES; ++s)
+        {
+            if (!check_cuda(cudaStreamCreateWithFlags(&slot.streams[s], cudaStreamNonBlocking),
+                            "cudaStreamCreate pool slot", errorOut))
+            {
+                streamsOk = false;
+                break;
+            }
+        }
+        if (!streamsOk
             || !check_cuda(cudaMalloc(&slot.d_parentAcc, 2 * L1 * sizeof(int16_t)),
                            "cudaMalloc slot parentAcc", errorOut)
             || !check_cuda(cudaHostAlloc(&slot.h_parentAcc, 2 * L1 * sizeof(int16_t),
@@ -1455,26 +1483,57 @@ bool CudaNnueBackend::eval_batch_mlp(const GpuMlpRequest* requests,
     ScopedStreamSlot guard(impl_->acquire_stream_slot());
     StreamSlot&      slot = *guard.slot;
 
-    if (!Impl::ensure_pair(slot.d_mlpReqs, slot.h_mlpReqs, slot.mlpCap, count, "alloc mlpReqs",
-                           errorOut)
-        || !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
-                              "alloc outValues", errorOut))
-        return false;
+    const int chunkSize = Impl::pipeline_chunk_size(count);
+    const int numStages = (count >= PIPELINE_MIN_COUNT) ? PIPELINE_STAGES : 1;
+    for (int s = 0; s < numStages; ++s)
+    {
+        if (!Impl::ensure_stage(slot.mlp[s], chunkSize, "alloc mlpReqs", errorOut)
+            || !Impl::ensure_stage(slot.outValues[s], chunkSize, "alloc outValues", errorOut))
+            return false;
+    }
 
-    std::memcpy(slot.h_mlpReqs, requests, std::size_t(count) * sizeof(GpuMlpRequest));
-    if (!check_cuda(cudaMemcpyAsync(slot.d_mlpReqs, slot.h_mlpReqs,
-                                    std::size_t(count) * sizeof(GpuMlpRequest),
-                                    cudaMemcpyHostToDevice, slot.stream),
-                    "H2D mlpReqs", errorOut))
-        return false;
+    int inflightOff[PIPELINE_STAGES] = {0, 0};
+    int inflightCnt[PIPELINE_STAGES] = {0, 0};
+    int stage                        = 0;
 
-    const int blocks = (count + MLP_WARPS_PER_BLOCK - 1) / MLP_WARPS_PER_BLOCK;
-    nnue_mlp_warp_kernel<<<blocks, MLP_WARPS_PER_BLOCK * 32, 0, slot.stream>>>(
-      impl_->network_view(), slot.d_mlpReqs, count, slot.d_outValues);
-    if (!check_cuda(cudaGetLastError(), "nnue_mlp_warp_kernel launch", errorOut))
-        return false;
+    for (int offset = 0; offset < count; offset += chunkSize)
+    {
+        const int n = std::min(chunkSize, count - offset);
+        if (inflightCnt[stage] > 0
+            && !Impl::drain_stage(slot, stage, inflightOff[stage], inflightCnt[stage], outValues,
+                                  nullptr, "sync mlp", errorOut))
+            return false;
 
-    return Impl::finish_batch(slot, count, outValues, "D2H mlp outValues", "sync mlp", errorOut);
+        std::memcpy(slot.mlp[stage].hPtr, requests + offset, std::size_t(n) * sizeof(GpuMlpRequest));
+        if (!check_cuda(cudaMemcpyAsync(slot.mlp[stage].dPtr, slot.mlp[stage].hPtr,
+                                        std::size_t(n) * sizeof(GpuMlpRequest),
+                                        cudaMemcpyHostToDevice, slot.streams[stage]),
+                        "H2D mlpReqs", errorOut))
+            return false;
+
+        const int blocks = (n + MLP_WARPS_PER_BLOCK - 1) / MLP_WARPS_PER_BLOCK;
+        nnue_mlp_warp_kernel<<<blocks, MLP_WARPS_PER_BLOCK * 32, 0, slot.streams[stage]>>>(
+          impl_->network_view(), slot.mlp[stage].dPtr, n, slot.outValues[stage].dPtr);
+        if (!check_cuda(cudaGetLastError(), "nnue_mlp_warp_kernel launch", errorOut)
+            || !check_cuda(cudaMemcpyAsync(slot.outValues[stage].hPtr, slot.outValues[stage].dPtr,
+                                           std::size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                           slot.streams[stage]),
+                           "D2H mlp outValues", errorOut))
+            return false;
+
+        inflightOff[stage] = offset;
+        inflightCnt[stage] = n;
+        if (numStages > 1)
+            stage ^= 1;
+    }
+
+    for (int s = 0; s < numStages; ++s)
+    {
+        if (!Impl::drain_stage(slot, s, inflightOff[s], inflightCnt[s], outValues, nullptr,
+                               "sync mlp", errorOut))
+            return false;
+    }
+    return true;
 }
 
 bool CudaNnueBackend::eval_batch_full(const GpuFullRequest* requests,
@@ -1493,25 +1552,57 @@ bool CudaNnueBackend::eval_batch_full(const GpuFullRequest* requests,
     ScopedStreamSlot guard(impl_->acquire_stream_slot());
     StreamSlot&      slot = *guard.slot;
 
-    if (!Impl::ensure_pair(slot.d_fullReqs, slot.h_fullReqs, slot.fullCap, count, "alloc fullReqs",
-                           errorOut)
-        || !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
-                              "alloc outValues", errorOut))
-        return false;
+    const int chunkSize = Impl::pipeline_chunk_size(count);
+    const int numStages = (count >= PIPELINE_MIN_COUNT) ? PIPELINE_STAGES : 1;
+    for (int s = 0; s < numStages; ++s)
+    {
+        if (!Impl::ensure_stage(slot.full[s], chunkSize, "alloc fullReqs", errorOut)
+            || !Impl::ensure_stage(slot.outValues[s], chunkSize, "alloc outValues", errorOut))
+            return false;
+    }
 
-    std::memcpy(slot.h_fullReqs, requests, std::size_t(count) * sizeof(GpuFullRequest));
-    if (!check_cuda(cudaMemcpyAsync(slot.d_fullReqs, slot.h_fullReqs,
-                                    std::size_t(count) * sizeof(GpuFullRequest),
-                                    cudaMemcpyHostToDevice, slot.stream),
-                    "H2D fullReqs", errorOut))
-        return false;
+    int inflightOff[PIPELINE_STAGES] = {0, 0};
+    int inflightCnt[PIPELINE_STAGES] = {0, 0};
+    int stage                        = 0;
 
-    nnue_full_eval_kernel<<<count, BLOCK_THREADS, 0, slot.stream>>>(
-      impl_->network_view(), slot.d_fullReqs, count, slot.d_outValues);
-    if (!check_cuda(cudaGetLastError(), "nnue_full_eval_kernel launch", errorOut))
-        return false;
+    for (int offset = 0; offset < count; offset += chunkSize)
+    {
+        const int n = std::min(chunkSize, count - offset);
+        if (inflightCnt[stage] > 0
+            && !Impl::drain_stage(slot, stage, inflightOff[stage], inflightCnt[stage], outValues,
+                                  nullptr, "sync full", errorOut))
+            return false;
 
-    return Impl::finish_batch(slot, count, outValues, "D2H full outValues", "sync full", errorOut);
+        std::memcpy(slot.full[stage].hPtr, requests + offset,
+                    std::size_t(n) * sizeof(GpuFullRequest));
+        if (!check_cuda(cudaMemcpyAsync(slot.full[stage].dPtr, slot.full[stage].hPtr,
+                                        std::size_t(n) * sizeof(GpuFullRequest),
+                                        cudaMemcpyHostToDevice, slot.streams[stage]),
+                        "H2D fullReqs", errorOut))
+            return false;
+
+        nnue_full_eval_kernel<<<n, BLOCK_THREADS, 0, slot.streams[stage]>>>(
+          impl_->network_view(), slot.full[stage].dPtr, n, slot.outValues[stage].dPtr);
+        if (!check_cuda(cudaGetLastError(), "nnue_full_eval_kernel launch", errorOut)
+            || !check_cuda(cudaMemcpyAsync(slot.outValues[stage].hPtr, slot.outValues[stage].dPtr,
+                                           std::size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                           slot.streams[stage]),
+                           "D2H full outValues", errorOut))
+            return false;
+
+        inflightOff[stage] = offset;
+        inflightCnt[stage] = n;
+        if (numStages > 1)
+            stage ^= 1;
+    }
+
+    for (int s = 0; s < numStages; ++s)
+    {
+        if (!Impl::drain_stage(slot, s, inflightOff[s], inflightCnt[s], outValues, nullptr,
+                               "sync full", errorOut))
+            return false;
+    }
+    return true;
 }
 
 bool CudaNnueBackend::eval_delta_batch(const int16_t*       parentAcc,
@@ -1533,24 +1624,24 @@ bool CudaNnueBackend::eval_delta_batch(const int16_t*       parentAcc,
 
     if (!Impl::ensure_pair(slot.d_deltaReqs, slot.h_deltaReqs, slot.deltaCap, count,
                            "alloc deltaReqs", errorOut)
-        || !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
-                              "alloc outValues", errorOut))
+        || !Impl::ensure_stage(slot.outValues[0], count, "alloc outValues", errorOut))
         return false;
 
     std::memcpy(slot.h_parentAcc, parentAcc, 2 * L1 * sizeof(int16_t));
     std::memcpy(slot.h_deltaReqs, children, std::size_t(count) * sizeof(GpuDeltaChild));
 
     if (!check_cuda(cudaMemcpyAsync(slot.d_parentAcc, slot.h_parentAcc,
-                                    2 * L1 * sizeof(int16_t), cudaMemcpyHostToDevice, slot.stream),
+                                    2 * L1 * sizeof(int16_t), cudaMemcpyHostToDevice,
+                                    slot.streams[0]),
                     "H2D parentAcc", errorOut)
         || !check_cuda(cudaMemcpyAsync(slot.d_deltaReqs, slot.h_deltaReqs,
                                        std::size_t(count) * sizeof(GpuDeltaChild),
-                                       cudaMemcpyHostToDevice, slot.stream),
+                                       cudaMemcpyHostToDevice, slot.streams[0]),
                        "H2D deltaReqs", errorOut))
         return false;
 
-    nnue_delta_batch_kernel<<<count, BLOCK_THREADS, 0, slot.stream>>>(
-      impl_->network_view(), slot.d_parentAcc, slot.d_deltaReqs, count, slot.d_outValues);
+    nnue_delta_batch_kernel<<<count, BLOCK_THREADS, 0, slot.streams[0]>>>(
+      impl_->network_view(), slot.d_parentAcc, slot.d_deltaReqs, count, slot.outValues[0].dPtr);
     if (!check_cuda(cudaGetLastError(), "nnue_delta_batch_kernel launch", errorOut))
         return false;
 
@@ -1574,54 +1665,75 @@ bool CudaNnueBackend::eval_batch_compact(const GpuCompactPosition* positions,
     ScopedStreamSlot guard(impl_->acquire_stream_slot());
     StreamSlot&      slot = *guard.slot;
 
-    if (!Impl::ensure_pair(slot.d_compactReqs, slot.h_compactReqs, slot.compactCap, count,
-                           "alloc compactReqs", errorOut))
-        return false;
-    if (outRawNnue != nullptr
-        && !Impl::ensure_pair(slot.d_outValues, slot.h_outValues, slot.outCap, count,
-                              "alloc compact outRawNnue", errorOut))
-        return false;
-    if (outScaled != nullptr
-        && !Impl::ensure_pair(slot.d_outScaled, slot.h_outScaled, slot.outScaledCap, count,
-                              "alloc compact outScaled", errorOut))
-        return false;
+    const int chunkSize = Impl::pipeline_chunk_size(count);
+    const int numStages = (count >= PIPELINE_MIN_COUNT) ? PIPELINE_STAGES : 1;
+    for (int s = 0; s < numStages; ++s)
+    {
+        if (!Impl::ensure_stage(slot.compact[s], chunkSize, "alloc compactReqs", errorOut))
+            return false;
+        if (outRawNnue != nullptr
+            && !Impl::ensure_stage(slot.outValues[s], chunkSize, "alloc compact outRawNnue",
+                                   errorOut))
+            return false;
+        if (outScaled != nullptr
+            && !Impl::ensure_stage(slot.outScaled[s], chunkSize, "alloc compact outScaled",
+                                   errorOut))
+            return false;
+    }
 
-    std::memcpy(slot.h_compactReqs, positions, std::size_t(count) * sizeof(GpuCompactPosition));
-    if (!check_cuda(cudaMemcpyAsync(slot.d_compactReqs, slot.h_compactReqs,
-                                    std::size_t(count) * sizeof(GpuCompactPosition),
-                                    cudaMemcpyHostToDevice, slot.stream),
-                    "H2D compactReqs", errorOut))
-        return false;
+    int inflightOff[PIPELINE_STAGES] = {0, 0};
+    int inflightCnt[PIPELINE_STAGES] = {0, 0};
+    int stage                        = 0;
 
-    nnue_compact_eval_kernel<<<count, BLOCK_THREADS, 0, slot.stream>>>(
-      impl_->network_view(), impl_->d_threatLut1, impl_->d_threatLut2, slot.d_compactReqs, count,
-      outRawNnue != nullptr ? slot.d_outValues : nullptr,
-      outScaled != nullptr ? slot.d_outScaled : nullptr);
-    if (!check_cuda(cudaGetLastError(), "nnue_compact_eval_kernel launch", errorOut))
-        return false;
+    for (int offset = 0; offset < count; offset += chunkSize)
+    {
+        const int n = std::min(chunkSize, count - offset);
+        if (inflightCnt[stage] > 0
+            && !Impl::drain_stage(slot, stage, inflightOff[stage], inflightCnt[stage], outRawNnue,
+                                  outScaled, "sync compact", errorOut))
+            return false;
 
-    if (outRawNnue != nullptr
-        && !check_cuda(cudaMemcpyAsync(slot.h_outValues, slot.d_outValues,
-                                       std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                       slot.stream),
-                       "D2H compact outRawNnue", errorOut))
-        return false;
+        std::memcpy(slot.compact[stage].hPtr, positions + offset,
+                    std::size_t(n) * sizeof(GpuCompactPosition));
+        if (!check_cuda(cudaMemcpyAsync(slot.compact[stage].dPtr, slot.compact[stage].hPtr,
+                                        std::size_t(n) * sizeof(GpuCompactPosition),
+                                        cudaMemcpyHostToDevice, slot.streams[stage]),
+                        "H2D compactReqs", errorOut))
+            return false;
 
-    if (outScaled != nullptr
-        && !check_cuda(cudaMemcpyAsync(slot.h_outScaled, slot.d_outScaled,
-                                       std::size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                       slot.stream),
-                       "D2H compact outScaled", errorOut))
-        return false;
+        nnue_compact_eval_kernel<<<n, BLOCK_THREADS, 0, slot.streams[stage]>>>(
+          impl_->network_view(), impl_->d_threatLut1, impl_->d_threatLut2,
+          slot.compact[stage].dPtr, n, outRawNnue != nullptr ? slot.outValues[stage].dPtr : nullptr,
+          outScaled != nullptr ? slot.outScaled[stage].dPtr : nullptr);
+        if (!check_cuda(cudaGetLastError(), "nnue_compact_eval_kernel launch", errorOut))
+            return false;
 
-    if (!check_cuda(cudaStreamSynchronize(slot.stream), "sync compact", errorOut))
-        return false;
+        if (outRawNnue != nullptr
+            && !check_cuda(cudaMemcpyAsync(slot.outValues[stage].hPtr, slot.outValues[stage].dPtr,
+                                           std::size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                           slot.streams[stage]),
+                           "D2H compact outRawNnue", errorOut))
+            return false;
 
-    if (outRawNnue != nullptr)
-        std::memcpy(outRawNnue, slot.h_outValues, std::size_t(count) * sizeof(int32_t));
-    if (outScaled != nullptr)
-        std::memcpy(outScaled, slot.h_outScaled, std::size_t(count) * sizeof(int32_t));
+        if (outScaled != nullptr
+            && !check_cuda(cudaMemcpyAsync(slot.outScaled[stage].hPtr, slot.outScaled[stage].dPtr,
+                                           std::size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                           slot.streams[stage]),
+                           "D2H compact outScaled", errorOut))
+            return false;
 
+        inflightOff[stage] = offset;
+        inflightCnt[stage] = n;
+        if (numStages > 1)
+            stage ^= 1;
+    }
+
+    for (int s = 0; s < numStages; ++s)
+    {
+        if (!Impl::drain_stage(slot, s, inflightOff[s], inflightCnt[s], outRawNnue, outScaled,
+                               "sync compact", errorOut))
+            return false;
+    }
     return true;
 }
 
