@@ -117,10 +117,21 @@ class GpuEvaluator {
     void set_batch_size(int batchSize);
     void set_batch_size_auto(bool isAuto);
 
+    int  hybrid_min_depth() const;
+    int  hybrid_min_children() const;
+    bool hybrid_refresh_to_gpu() const;
+    void set_hybrid_min_depth(int minDepth);
+    void set_hybrid_min_children(int minChildren);
+    void set_hybrid_refresh_to_gpu(bool enabled);
+
+    void     record_cpu_eval();
+    void     record_gpu_refresh_eval();
     void     record_cache_hit();
     void     record_cache_miss();
     void     reset_telemetry();
+    uint64_t cpu_evals() const;
     uint64_t gpu_evals() const;
+    uint64_t gpu_refresh_evals() const;
     uint64_t gpu_batches() const;
     uint64_t cache_hits() const;
     uint64_t cache_misses() const;
@@ -142,6 +153,9 @@ class GpuEvaluator {
     std::atomic<bool>    enabled_{true};
     std::atomic<int>     batchSize_{256};
     std::atomic<bool>    batchSizeAuto_{true};
+    std::atomic<int>     hybridMinDepth_{4};
+    std::atomic<int>     hybridMinChildren_{12};
+    std::atomic<bool>    hybridRefreshToGpu_{true};
 
     std::thread             driverThread_;
     std::condition_variable driverCv_;
@@ -153,7 +167,9 @@ class GpuEvaluator {
     std::array<std::atomic<bool>, PERSISTENT_SLOT_COUNT> slotClaimed_{};
     std::atomic<uint32_t>                                nextSlotCursor_{0};
 
+    mutable std::atomic<uint64_t> cpuEvals_{0};
     mutable std::atomic<uint64_t> gpuEvals_{0};
+    mutable std::atomic<uint64_t> gpuRefreshEvals_{0};
     mutable std::atomic<uint64_t> gpuBatches_{0};
     std::atomic<uint64_t>         cacheHits_{0};
     std::atomic<uint64_t>         cacheMisses_{0};

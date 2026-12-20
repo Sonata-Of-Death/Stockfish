@@ -1192,9 +1192,13 @@ moves_loop:  // When in check, search starts here
         return probCutBeta;
 
 #ifdef USE_CUDA
-    if (((PvNode && depth >= 4) || (!cutNode && depth >= 6)) && !ss->inCheck && gpuEvaluator
-        && gpuEvaluator->is_hybrid_active() && gpuEvaluator->mode() != GPU::GpuMode::Persistent)
-        prefetch_siblings_gpu(pos);
+    if (!ss->inCheck && gpuEvaluator && gpuEvaluator->is_hybrid_active()
+        && gpuEvaluator->mode() != GPU::GpuMode::Persistent)
+    {
+        const int minDepth = gpuEvaluator->hybrid_min_depth();
+        if ((PvNode && depth >= minDepth) || (!cutNode && depth >= minDepth + 2))
+            prefetch_siblings_gpu(pos);
+    }
 #endif
 
     const PieceToHistory* contHist[] = {
@@ -2006,7 +2010,20 @@ Value Search::Worker::evaluate(const Position& pos) {
                 return Eval::scale_evaluation(rawNnue, pos);
             }
             gpuEvaluator->record_cache_miss();
+
+            if (gpuEvaluator->hybrid_refresh_to_gpu() && accumulatorStack.needs_full_refresh(pos))
+            {
+                GPU::GpuCompactPosition cp{};
+                GPU::GpuEvaluator::pack_compact_position(pos, network[numaAccessToken], cp);
+                if (gpuEvaluator->evaluate_batch_compact(&cp, 1, &rawNnue, nullptr))
+                {
+                    gpuEvaluator->record_gpu_refresh_eval();
+                    gpuEvaluator->store_shared_cache(pos.key(), rawNnue);
+                    return Eval::scale_evaluation(rawNnue, pos);
+                }
+            }
         }
+        gpuEvaluator->record_cpu_eval();
     }
 #endif
     return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
@@ -2017,14 +2034,14 @@ Value Search::Worker::evaluate(const Position& pos) {
 // parent-delta GPU wave and stores their raw NNUE values in the shared cache.
 void Search::Worker::prefetch_siblings_gpu(Position& pos) {
     constexpr int MaxPrefetchChildren = 64;
-    constexpr int MinPrefetchChildren = 12;
+    const int     minPrefetchChildren = gpuEvaluator->hybrid_min_children();
 
     const auto& latestAcc = accumulatorStack.latest();
     if (!latestAcc.computed[WHITE] || !latestAcc.computed[BLACK])
         return;
 
     const int maxBatch = std::min(MaxPrefetchChildren, gpuEvaluator->batch_size());
-    if (maxBatch < MinPrefetchChildren)
+    if (maxBatch < minPrefetchChildren)
         return;
 
     std::array<Key, MaxPrefetchChildren> childKeys{};
@@ -2053,7 +2070,7 @@ void Search::Worker::prefetch_siblings_gpu(Position& pos) {
         pos.undo_move(m);
     }
 
-    if (count < MinPrefetchChildren)
+    if (count < minPrefetchChildren)
         return;
 
     std::array<Value, MaxPrefetchChildren> outVals{};

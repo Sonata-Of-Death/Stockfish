@@ -107,6 +107,16 @@ void AccumulatorStack::evaluate(const Position&           pos,
     }
 }
 
+bool AccumulatorStack::needs_full_refresh(const Position& pos) const noexcept {
+    if (size <= 1)
+        return false;
+    const usize last_white = find_last_usable_accumulator(WHITE, pos);
+    const usize last_black = find_last_usable_accumulator(BLACK, pos);
+    return last_white == size - 1 && last_black == size - 1
+        && !accumulators[last_white].computed[WHITE]
+        && !accumulators[last_black].computed[BLACK];
+}
+
 void AccumulatorStack::evaluate_side(Color                     perspective,
                                      const Position&           pos,
                                      const FeatureTransformer& featureTransformer,

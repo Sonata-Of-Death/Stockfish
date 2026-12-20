@@ -267,6 +267,21 @@ void Engine::register_gpu_options() {
                     gpuEvaluator->set_batch_size(parsed);
                     return std::optional<std::string>{std::nullopt};
                 }));
+
+    options.add("GPUHybridMinDepth", Option(4, 1, 32, [this](const Option& o) {
+                    gpuEvaluator->set_hybrid_min_depth(int(o));
+                    return std::nullopt;
+                }));
+
+    options.add("GPUHybridMinChildren", Option(12, 2, 64, [this](const Option& o) {
+                    gpuEvaluator->set_hybrid_min_children(int(o));
+                    return std::nullopt;
+                }));
+
+    options.add("GPUHybridRefreshToGPU", Option(true, [this](const Option& o) {
+                    gpuEvaluator->set_hybrid_refresh_to_gpu(int(o) != 0);
+                    return std::nullopt;
+                }));
 }
 #endif
 

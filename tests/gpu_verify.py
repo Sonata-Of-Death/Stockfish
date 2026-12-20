@@ -215,13 +215,56 @@ def test_uci_options(exe: Path) -> str:
         "GPUDevice",
         EXPECTED_GPUMODE,
         "option name GPUBatchSize type string default auto",
+        "GPUHybridMinDepth",
+        "GPUHybridMinChildren",
+        "GPUHybridRefreshToGPU",
         "uciok",
     ]:
         if expected not in out:
             raise AssertionError(f"Missing '{expected}' in uci output")
     if "gpusearch" in out.lower():
         raise AssertionError("Obsolete gpusearch option still present in uci output")
-    return "UseGPU, GPUDevice, GPUMode (hybrid/persistent/batch/cpu), GPUBatchSize=auto, uciok"
+    return "UseGPU, GPUDevice, GPUMode, GPUBatchSize=auto, GPUHybrid* options, uciok"
+
+
+def test_hybrid_routing_and_telemetry(exe: Path) -> str:
+    proc = subprocess.Popen(
+        [str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, cwd=str(exe.parent), bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    out_lines: list[str] = []
+    for cmd in [
+        "setoption name GPUMode value hybrid",
+        "setoption name GPUHybridMinDepth value 4",
+        "setoption name GPUHybridMinChildren value 12",
+        "setoption name GPUHybridRefreshToGPU value true",
+        "isready",
+        "position startpos",
+        "go depth 10",
+    ]:
+        proc.stdin.write(cmd + "\n")
+    proc.stdin.flush()
+    for line in proc.stdout:
+        out_lines.append(line.rstrip("\r\n"))
+        if out_lines[-1].startswith("bestmove "):
+            break
+    proc.stdin.write("gpuinfo\nquit\n")
+    proc.stdin.flush()
+    out_lines.extend(ln.rstrip("\r\n") for ln in proc.stdout)
+    proc.wait(timeout=30.0)
+    full = "\n".join(out_lines)
+    m = re.search(
+        r"Telemetry:\s*cpuEvals=(\d+),\s*gpuEvals=(\d+),\s*gpuRefreshEvals=(\d+),"
+        r"\s*gpuBatches=(\d+),\s*cacheHits=(\d+),\s*cacheMisses=(\d+),\s*cacheHitRate=([\d.]+)%",
+        full,
+    )
+    if not m:
+        raise AssertionError(f"Missing hybrid telemetry line in gpuinfo:\n{full}")
+    cpu_e, gpu_e, ref_e = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if cpu_e <= 0 or gpu_e <= 0:
+        raise AssertionError(f"Expected non-zero cpuEvals & gpuEvals: {m.group(0)}")
+    return f"cpuEvals={cpu_e}, gpuEvals={gpu_e}, gpuRefreshEvals={ref_e}, hitRate={m.group(7)}%"
 
 
 def test_gpubatchsize_autotune(exe: Path) -> str:
@@ -467,6 +510,7 @@ def main() -> int:
         ("GPU benchmark & Compact bit-exact accuracy", test_gpubench),
         ("GPUMode switching & rejection", test_gpumode_switching),
         ("GPUBatchSize auto-tune & validation", test_gpubatchsize_autotune),
+        ("Hybrid routing thresholds & telemetry", test_hybrid_routing_and_telemetry),
         ("Eval parity across all modes", test_eval_parity),
         ("Edge-case FEN strict parity (13 FENs)", test_edge_case_parity),
         ("Perft verification (startpos & kiwipete)", test_perft_verification),

@@ -107,6 +107,8 @@ class AccumulatorStack {
                   // Silence spurious warning on GCC 10
                   [[maybe_unused]] AccumulatorCaches& cache) noexcept;
 
+    [[nodiscard]] bool needs_full_refresh(const Position& pos) const noexcept;
+
    private:
     [[nodiscard]] AccumulatorState& mut_latest() noexcept;
 

@@ -544,10 +544,18 @@ std::string GpuEvaluator::format_gpu_info() const {
        << "\n";
     ss << "Network VRAM bytes: " << backend_.vram_network_bytes() << " ("
        << (backend_.vram_network_bytes() / (1024 * 1024)) << " MiB)\n";
-    ss << "Telemetry: gpuEvals=" << gpuEvals_.load(std::memory_order_relaxed)
+    const uint64_t hits   = cacheHits_.load(std::memory_order_relaxed);
+    const uint64_t misses = cacheMisses_.load(std::memory_order_relaxed);
+    const uint64_t total  = hits + misses;
+    const double   rate   = total > 0 ? (100.0 * static_cast<double>(hits) / static_cast<double>(total)) : 0.0;
+    ss << std::fixed << std::setprecision(1);
+    ss << "Telemetry: cpuEvals=" << cpuEvals_.load(std::memory_order_relaxed)
+       << ", gpuEvals=" << gpuEvals_.load(std::memory_order_relaxed)
+       << ", gpuRefreshEvals=" << gpuRefreshEvals_.load(std::memory_order_relaxed)
        << ", gpuBatches=" << gpuBatches_.load(std::memory_order_relaxed)
-       << ", cacheHits=" << cacheHits_.load(std::memory_order_relaxed)
-       << ", cacheMisses=" << cacheMisses_.load(std::memory_order_relaxed);
+       << ", cacheHits=" << hits
+       << ", cacheMisses=" << misses
+       << ", cacheHitRate=" << rate << "%";
     return ss.str();
 }
 
@@ -859,17 +867,47 @@ void GpuEvaluator::set_batch_size_auto(bool isAuto) {
     batchSizeAuto_.store(isAuto, std::memory_order_release);
 }
 
+int  GpuEvaluator::hybrid_min_depth() const { return hybridMinDepth_.load(std::memory_order_relaxed); }
+int  GpuEvaluator::hybrid_min_children() const {
+    return hybridMinChildren_.load(std::memory_order_relaxed);
+}
+bool GpuEvaluator::hybrid_refresh_to_gpu() const {
+    return hybridRefreshToGpu_.load(std::memory_order_relaxed);
+}
+
+void GpuEvaluator::set_hybrid_min_depth(int minDepth) {
+    hybridMinDepth_.store(std::clamp(minDepth, 1, 32), std::memory_order_release);
+}
+
+void GpuEvaluator::set_hybrid_min_children(int minChildren) {
+    hybridMinChildren_.store(std::clamp(minChildren, 2, 64), std::memory_order_release);
+}
+
+void GpuEvaluator::set_hybrid_refresh_to_gpu(bool enabled) {
+    hybridRefreshToGpu_.store(enabled, std::memory_order_release);
+}
+
+void GpuEvaluator::record_cpu_eval() { cpuEvals_.fetch_add(1, std::memory_order_relaxed); }
+void GpuEvaluator::record_gpu_refresh_eval() {
+    gpuRefreshEvals_.fetch_add(1, std::memory_order_relaxed);
+}
 void GpuEvaluator::record_cache_hit() { cacheHits_.fetch_add(1, std::memory_order_relaxed); }
 void GpuEvaluator::record_cache_miss() { cacheMisses_.fetch_add(1, std::memory_order_relaxed); }
 
 void GpuEvaluator::reset_telemetry() {
+    cpuEvals_.store(0, std::memory_order_relaxed);
     gpuEvals_.store(0, std::memory_order_relaxed);
+    gpuRefreshEvals_.store(0, std::memory_order_relaxed);
     gpuBatches_.store(0, std::memory_order_relaxed);
     cacheHits_.store(0, std::memory_order_relaxed);
     cacheMisses_.store(0, std::memory_order_relaxed);
 }
 
+uint64_t GpuEvaluator::cpu_evals() const { return cpuEvals_.load(std::memory_order_relaxed); }
 uint64_t GpuEvaluator::gpu_evals() const { return gpuEvals_.load(std::memory_order_relaxed); }
+uint64_t GpuEvaluator::gpu_refresh_evals() const {
+    return gpuRefreshEvals_.load(std::memory_order_relaxed);
+}
 uint64_t GpuEvaluator::gpu_batches() const { return gpuBatches_.load(std::memory_order_relaxed); }
 uint64_t GpuEvaluator::cache_hits() const { return cacheHits_.load(std::memory_order_relaxed); }
 uint64_t GpuEvaluator::cache_misses() const { return cacheMisses_.load(std::memory_order_relaxed); }
