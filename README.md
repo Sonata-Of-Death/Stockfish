@@ -204,11 +204,15 @@ the [UCI commands][wiki-uci-link] supported by Stockfish.
 | `UseGPU` | check | `true` (if GPU ready) | Enable or disable CUDA GPU evaluation at runtime. |
 | `GPUDevice` | spin | `0` | Select CUDA device index (`0 .. deviceCount - 1`) and upload NNUE weights. |
 | `GPUMode` | combo | `hybrid` | Evaluation mode: `hybrid`, `persistent`, `batch`, or `cpu`. |
-| `GPUBatchSize` | spin | `256` | Maximum child batch size (`16 .. 4096`) for GPU delta prefetch waves. |
+| `GPUBatchSize` | string | `auto` | Adaptive auto-tuned batch size (`auto` or integer `16 .. 16384`). |
+| `GPUHybridMinDepth` | spin | `4` | Minimum PV search depth (`1 .. 32`) for hybrid GPU sibling prefetch waves. |
+| `GPUHybridMinChildren` | spin | `12` | Minimum non-refresh sibling children (`2 .. 64`) before launching a GPU wave. |
+| `GPUHybridRefreshToGPU` | check | `true` | Route genuine double-perspective full accumulator refreshes to GPU in `hybrid` mode. |
 
-  * `hybrid`: CPU incremental search evaluation backed by parent-delta GPU
-    sibling prefetch waves (`nnue_delta_batch_kernel`) and a lock-free
-    131,072-entry shared Zobrist cache (`GpuSharedEvalCache`).
+  * `hybrid`: Adaptive complexity/batch routing keeping fast incremental
+    evaluations on CPU while routing genuine double-refresh nodes and
+    high-branching interior sibling waves (`nnue_delta_batch_kernel`) to GPU,
+    backed by a lock-free 131,072-entry shared Zobrist cache (`GpuSharedEvalCache`).
   * `persistent`: Evaluates every `Search::Worker::evaluate` call on GPU via the
     16-block time-sliced persistent worker (`GpuEvaluator::evaluate_single_gpu`).
   * `batch`: Batched delta sibling prefetching with `GpuSharedEvalCache` lookup.
@@ -216,15 +220,21 @@ the [UCI commands][wiki-uci-link] supported by Stockfish.
 
 ### Custom UCI / CLI Commands
 
-  * `batch_analyze <gpu|cpu|cpu-fresh> <games_file> [ply0|ply1] [threads] [batch_size] [out_json]`:
-    Analyzes thousands of games from a `<game_id>\t<uci_moves>` file in bulk
-    (`ply0` static eval or `ply1` full legal-reply blunder/mistake/inaccuracy/ACPL
-    analysis with 64-bit evaluation checksum). Automatically falls back to CPU
-    when no usable CUDA GPU is available.
-  * `gpuinfo`: Prints detected CUDA devices, compute capability, SM count, VRAM
-    usage, network VRAM footprint, active `GPUMode`, and runtime telemetry counters.
-  * `gpubench`: Runs a bit-exact CPU-vs-GPU verification check across MLP, FULL,
-    DELTA, and Compact kernels and measures batched NNUE throughput and latency.
+  * `batch_analyze <gpu|cpu|cpu-fresh> <games_file.(txt|pgn|epd)> [ply0|ply1] [threads] [batch_size|auto] [out.(json|jsonl|csv)]`:
+    Analyzes thousands of games or EPD positions natively in bulk without
+    external Python wrappers. Supports legacy `<game_id>\t<uci_moves>` `.txt`,
+    direct `.pgn` (comments, nested RAVs, NAGs, SAN resolution, Standard variant
+    filtering), and `.epd` suites, outputting summary `.json`, per-record `.jsonl`,
+    or `.csv` (`ply0` static eval or `ply1` blunder/mistake/inaccuracy/ACPL with
+    64-bit checksum). Automatically falls back to CPU when no usable CUDA GPU is
+    available.
+  * `gpuinfo`: Prints detected CUDA devices, compute capability, SM count, WMMA
+    support, VRAM usage, network VRAM footprint, active `GPUMode`, `GPUBatchSize`
+    (`auto` or `manual`), and live routing telemetry (`cpuEvals`, `gpuEvals`,
+    `gpuRefreshEvals`, `gpuBatches`, `cacheHits`, `cacheMisses`, `cacheHitRate%`).
+  * `gpubench`: Runs a bit-exact CPU-vs-GPU verification check across MLP, WMMA
+    Tensor Core, FULL, DELTA, and Compact kernels, measures batched NNUE
+    throughput and latency, and reports the auto-tuned `GPUBatchSize`.
   * `compiler`: Reports compiler details and includes `CUDA` in `Compilation settings`
     when built with `USE_CUDA`.
 
@@ -246,61 +256,99 @@ verifies No-GPU fallback, and generates PNG charts + report):
 python tests/benchmark_2218_games.py --pgn-dir "<path-to-pgn-folder>"
 ```
 
+## v0.2 Release Highlights
+
+  * **2-Stage Double-Buffered Async CUDA Pool**: `StreamSlot` upgraded with 2
+    non-blocking streams and 2-stage pinned host/device staging buffers
+    (`StageBuffer`) pipelining batches `>= 1024` across PCIe transfers and kernel
+    execution.
+  * **Adaptive `GPUBatchSize=auto`**: Micro-benchmarks compact kernel candidates
+    capped by SM count and free VRAM on network upload and inside `gpubench`.
+  * **Adaptive Complexity/Batch Hybrid Routing**: Adds `GPUHybridMinDepth`,
+    `GPUHybridMinChildren`, `GPUHybridRefreshToGPU`, and live `cpuEvals` /
+    `gpuEvals` / `gpuRefreshEvals` / `cacheHitRate%` telemetry (replacing Dual-Net
+    routing because Stockfish 2026 ships a single unified 131 MiB network
+    `nn-6abd563d6cfa.nnue` with no Small Net).
+  * **INT8 Tensor Core (WMMA) MLP Path**: Implements `nvcuda::wmma` `m16n16k16`
+    (`signed char -> int32_t`, lossless for `[0, 127]` transformed inputs) with
+    `wmma_max_err=0` on `sm_75+` and stack counting-sort directly into pinned
+    memory (`WMMA-4096: 5.04 MEval/s`). `__dp4a` remains the default path because
+    warp-uniform sparse skipping outperforms dense WMMA tiles on sparse 1024-dim
+    NNUE activations and provides `< sm_75` compatibility.
+  * **Native PGN/EPD & JSONL/CSV Bulk Analysis**: Direct C++ PGN/SAN and EPD
+    parsing with structured `.jsonl` and `.csv` outputs inside `batch_analyze`.
+  * **CI Matrix & Expanded Parity Suite**: GitHub Actions CI covering Windows
+    MSVC CPU-only, Linux GCC/Clang CPU-only, and Linux CUDA (`sm_86` CMake +
+    Makefile), plus `18/18` local verification checks including 13 edge-case FENs
+    and `perft` verification.
+
 ## Hardware Verification and Benchmarks
 
 Verified on **NVIDIA GeForce RTX 5050 Laptop GPU** (`sm_120`, 20 SMs, 8123 MiB VRAM,
-CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
+WMMA=yes, CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
+
+### Cross-GPU Compatibility and Benchmark Matrix
+
+| GPU / Architecture | Compute / Kernels | CUDA | `ply1` Speed (`MEval/s`) | GPU vs 16T CPU | Network VRAM | Parity |
+| :--- | :--- | :--- | ---: | ---: | ---: | :--- |
+| RTX 5050 Laptop (v0.1 baseline) | `sm_120` (`__dp4a`) | `13.5` | `6.38` (`667.55 ms`) | `1.45x` | `131 MiB` | `0` err |
+| **RTX 5050 Laptop (v0.2 current)** | **`sm_120` (`__dp4a` + WMMA)** | **`13.5`** | **`6.90` (`616.70 ms`)** | **`1.80x`** | **`134 MiB`** | **`0` err** |
+| Hopper / Ada / Ampere / Turing | `sm_75`, `sm_86`, `sm_89`, `sm_90` (`__dp4a` + WMMA) | `12.x / 13.x` | Supported (untested) | — | `134 MiB` | Expected `0` |
+| Pascal / Volta | `sm_61`, `sm_70` (`__dp4a` only) | `12.x` | Supported (untested) | — | `131 MiB` | Expected `0` |
+| Older (`< sm_61`) / No GPU | Automatic CPU Fallback | None req. | CPU (`1,079.94 ms`) | `1.00x` | `0 MiB` | `0` err |
 
 ### Bit-Exact Parity vs CPU
 
-  * `gpubench` accuracy (`18` diverse FENs, `44` legal delta children):
-    `mlp_max_err=0`, `full_max_err=0`, `delta_max_err=0`,
-    `compact_max_err=0 (raw=0, scaled=0)`.
+  * `gpubench` accuracy (`18` diverse FENs, `44` legal delta children, `288` tiled
+    WMMA FENs): `mlp_max_err=0`, `wmma_max_err=0`, `full_max_err=0`,
+    `delta_max_err=0`, `compact_max_err=0 (raw=0, scaled=0)`.
   * `bench 16 1 12` node-count parity: **`1,539,078` nodes** identically across
-    CUDA `hybrid` (`511,151 nps`), CUDA `cpu` (`780,465 nps`),
-    `CUDA_VISIBLE_DEVICES=-1` fallback (`784,843 nps`), and CPU-only build
-    (`773,794 nps`).
-  * `eval` parity: identical `+206` (`startpos`), `-561` (`kiwipete`), and
-    `+14` (`endgame`) internal units across `hybrid`, `persistent`, `cpu`,
-    `CUDA_VISIBLE_DEVICES=-1`, and `build-cpu`.
+    CUDA `hybrid` (`388,361 nps`, `3,963 ms`), CUDA `cpu` (`542,501 nps`,
+    `2,837 ms`), `CUDA_VISIBLE_DEVICES=-1` fallback (`554,422 nps`, `2,776 ms`),
+    and CPU-only build (`571,935 nps`, `2,691 ms`).
+  * `eval` parity: `0` unit diff across `startpos`, `kiwipete`, and 13 edge-case
+    FENs (promotions, underpromotions, en passant, partial/no castling, king
+    mirroring, endgames, `rule50=90`, dense threats, and Chess960).
 
-### Batched NNUE Kernel Throughput (`build/stockfish.exe gpubench`)
+### Batched NNUE Kernel Throughput (`build/stockfish.exe gpubench`, v0.2)
 
 | Batch Size | Kernel(s) | Throughput (MEval/s) | Average Latency (us) |
 | :--- | :--- | :--- | :--- |
-| `64` | MLP / FULL / Compact | `0.55` / `0.55` / `0.62` | `115.85` / `116.28` / `103.77` |
-| `256` | MLP / FULL / Compact | `1.83` / `1.57` / `2.05` | `139.63` / `162.61` / `124.74` |
-| `1024` | MLP / FULL / Compact | `3.91` / `2.44` / `4.61` | `261.94` / `419.99` / `222.03` |
-| `4096` | MLP / FULL / Compact | `6.90` / `3.56` / `5.97` | `593.31` / `1150.26` / `685.88` |
-| `8192` | Compact | `5.71` | `1434.25` |
-| `256` | Parent-Delta | `1.34` | `191.02` |
+| `64` | MLP / FULL / Compact | `0.79` / `0.69` / `0.84` | `80.92` / `92.61` / `75.75` |
+| `256` | MLP / FULL / Compact | `2.29` / `1.63` / `2.24` | `111.91` / `156.62` / `114.28` |
+| `1024` | MLP / FULL / Compact | `4.37` / `3.14` / `5.03` | `234.18` / `326.31` / `203.46` |
+| `4096` | MLP / FULL / Compact | `5.59` / `3.59` / `5.95` | `733.23` / `1140.39` / `688.69` |
+| `4096` | INT8 WMMA (`m16n16k16`) | `5.04` | `812.98` |
+| `8192` | Compact (auto-tuned default) | **`6.49`** | **`1261.75`** |
+| `256` | Parent-Delta | `1.40` | `182.81` |
 
-### All-2,191-Game Bulk Analysis (`batch_analyze` on 2,218 PGN Files)
+### All-2,191-Game Bulk Analysis (`batch_analyze` on 2,218 PGN Files, v0.2)
 
 The benchmark script (`tests/benchmark_2218_games.py`) scans `2,218` `.pgn` files
 and evaluates **`2,191` valid Standard chess games** (`27` files filtered out:
 `23` non-Standard variants and `4` files with zero moves), covering `136,698` total
 plies (`125,812` static evals in `ply0`; `4,256,595` legal child evals in `ply1`):
 
-| Level & Configuration | Elapsed | Throughput | Speedup (GPU vs Config) | Checksum |
+| Level & Configuration | Elapsed (v0.2) | Throughput | Speedup (GPU vs Config) | Checksum |
 | :--- | ---: | ---: | ---: | :--- |
-| `ply0` — RTX 5050 GPU (`16T`, `B8192`) | **`32.50 ms`** | `3.87 MEval/s` (`67,423 games/s`) | `1.00x` | `0x86ac533cf15f6be9` |
-| `ply0` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, `16T`) | `63.83 ms` | `1.97 MEval/s` | `1.96x` | `0x86ac533cf15f6be9` |
-| `ply0` — 16T CPU Incremental | `64.64 ms` | `1.95 MEval/s` | `1.99x` | `0x86ac533cf15f6be9` |
-| `ply0` — 1T CPU Incremental | `464.24 ms` | `0.27 MEval/s` | `14.29x` | `0x86ac533cf15f6be9` |
-| `ply0` — 16T CPU Fresh-Position | `13,255.51 ms` | `0.0095 MEval/s` | `407.91x` | `0x86ac533cf15f6be9` |
-| `ply1` — RTX 5050 GPU (`16T`, `B8192`, `530` batches) | **`667.55 ms`** | `6.38 MEval/s` (`3,282 games/s`) | `1.00x` | `0x00ec386360117f09` |
-| `ply1` — 16T CPU Incremental | `965.28 ms` | `4.41 MEval/s` | `1.45x` | `0x00ec386360117f09` |
-| `ply1` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, `16T`) | `991.40 ms` | `4.29 MEval/s` | `1.49x` | `0x00ec386360117f09` |
-| `ply1` — Native CPU-Only Build (`CUDA=OFF`, `16T`) | `1,025.40 ms` | `4.15 MEval/s` | `1.54x` | `0x00ec386360117f09` |
-| `ply1` — Official SF19 (`100g` via 16 UCI pipes, `depth 1`) | `1,627.94 ms` (`~35.67 s` extrap.) | — | `~53.4x` | (`nn-1a298aa575a0`) |
-| `ply1` — 16T CPU Fresh-Position | `402,746.39 ms` | `0.0106 MEval/s` | `603.32x` | `0x00ec386360117f09` |
+| `ply0` — RTX 5050 GPU (`16T`, `B8192` auto) | **`29.85 ms`** | `4.21 MEval/s` (`73,400 games/s`) | `1.00x` | `0x86ac533cf15f6be9` |
+| `ply0` — 16T CPU Incremental | `63.90 ms` | `1.97 MEval/s` | `2.14x` | `0x86ac533cf15f6be9` |
+| `ply0` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, `16T`) | `66.89 ms` | `1.88 MEval/s` | `2.24x` | `0x86ac533cf15f6be9` |
+| `ply0` — 1T CPU Incremental (v0.1 ref.) | `464.24 ms` | `0.27 MEval/s` | `15.55x` | `0x86ac533cf15f6be9` |
+| `ply0` — 16T CPU Fresh-Position (v0.1 ref.) | `13,255.51 ms` | `0.0095 MEval/s` | `444.07x` | `0x86ac533cf15f6be9` |
+| `ply1` — RTX 5050 GPU (`16T`, `B8192` auto) | **`616.70 ms`** | `6.90 MEval/s` (`3,553 games/s`) | `1.00x` | `0x00ec386360117f09` |
+| `ply1` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, `16T`) | `1,079.94 ms` | `3.94 MEval/s` | `1.75x` | `0x00ec386360117f09` |
+| `ply1` — 16T CPU Incremental | `1,110.68 ms` | `3.83 MEval/s` | `1.80x` | `0x00ec386360117f09` |
+| `ply1` — Native CPU-Only Build (`CUDA=OFF`, `16T`) | `1,111.96 ms` | `3.83 MEval/s` | `1.80x` | `0x00ec386360117f09` |
+| `ply1` — Official SF19 (`100g` via 16 UCI pipes, `depth 1`) | `1,627.94 ms` (`~35.67 s` extrap.) | — | `~57.8x` | (`nn-1a298aa575a0`) |
+| `ply1` — 16T CPU Fresh-Position (v0.1 ref.) | `402,746.39 ms` | `0.0106 MEval/s` | `653.07x` | `0x00ec386360117f09` |
 
 Across all `2,191` games in `ply1`, GPU, CPU incremental, CPU fresh-position,
 `CUDA_VISIBLE_DEVICES=-1` fallback, and CPU-only build produced identical
 tactical counts (`57,239` blunders, `15,331` mistakes, `11,205` inaccuracies,
-`50,696,706` total CPL, `370.8665` ACPL) while RTX 5050 reached `100.0%` peak
-GPU utilization (`39.09%` average, `2,514 MiB` peak VRAM) via `nvidia-smi`.
+`50,696,706` total CPL, `370.8665` ACPL). Compared to v0.1, double-buffered async
+transfers and auto-tuning reduced `ply0` GPU time from `32.50 ms` to `29.85 ms`
+and `ply1` GPU time from `667.55 ms` to `616.70 ms` (`+8.2%` end-to-end).
 
 ### Visual Benchmark Charts
 
@@ -314,10 +362,12 @@ GPU utilization (`39.09%` average, `2,514 MiB` peak VRAM) via `nvidia-smi`.
 
 ### Automated Verification (`tests/gpu_verify.py`)
 
-  * `13/13` checks passing (`[PASS]`), including `CUDA_VISIBLE_DEVICES=-1`
-    fallback (`Active GPU ready: no (CPU fallback active)`, `UseGPU=false`,
-    `GPUMode=cpu`, exact `1,539,078` `bench` parity, and `batch_analyze gpu`
-    falling back to CPU seamlessly).
+  * `18/18` checks passing (`[PASS]`), covering UCI options (`GPUBatchSize=auto`,
+    `GPUHybrid*`), `compiler`, `gpuinfo`, `gpubench` (MLP/WMMA/FULL/Delta/Compact
+    `0` error), 13 edge-case FENs, `perft` (`startpos` & `kiwipete`), direct
+    PGN/EPD + JSONL/CSV `batch_analyze`, hybrid telemetry, Chess960, 16-thread
+    search stress tests, and `CUDA_VISIBLE_DEVICES=-1` automatic CPU fallback
+    with exact `1,539,078` `bench` parity.
 
 ## Terms of use
 
