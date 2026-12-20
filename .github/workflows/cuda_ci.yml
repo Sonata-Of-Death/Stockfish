@@ -58,6 +58,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake ${{ matrix.pkg }}
 
+      - name: Download default NNUE network
+        run: curl -sSL -o "src/${NNUE_NET}" "${NNUE_URL}"
+
       - name: Configure and build CPU-only
         env:
           CC: ${{ matrix.cc }}
@@ -65,40 +68,33 @@ jobs:
         run: |
           cmake -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTOCKFISH_USE_CUDA=OFF
           cmake --build build-cpu --parallel
-
-      - name: Download default NNUE network
-        run: curl -sSL -o "build-cpu/${NNUE_NET}" "${NNUE_URL}"
+          cp "src/${NNUE_NET}" "build-cpu/${NNUE_NET}"
 
       - name: Run bench smoke test
         run: ./build-cpu/stockfish bench 16 1 10
 
   cuda-linux-compile:
-    name: CUDA compile-check (Linux CUDA 12.6)
+    name: CUDA compile-check (Linux CUDA)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install build tools and CUDA toolkit
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake
+          sudo apt-get install -y ninja-build cmake nvidia-cuda-toolkit
 
-      - name: Install CUDA Toolkit 12.6
-        uses: Jimver/cuda-toolkit@v0.2.21
-        with:
-          cuda: "12.6.0"
+      - name: Download default NNUE network
+        run: curl -sSL -o "src/${NNUE_NET}" "${NNUE_URL}"
 
       - name: Build CUDA via CMake (sm_86)
         run: |
+          nvcc --version
           cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTOCKFISH_USE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
           cmake --build build-cuda --parallel
-
-      - name: Download default NNUE network
-        run: |
-          curl -sSL -o "build-cuda/${NNUE_NET}" "${NNUE_URL}"
-          cp "build-cuda/${NNUE_NET}" "src/${NNUE_NET}"
+          cp "src/${NNUE_NET}" "build-cuda/${NNUE_NET}"
 
       - name: Verify CPU fallback on headless CI runner
         run: |
