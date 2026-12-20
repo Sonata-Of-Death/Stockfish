@@ -58,6 +58,7 @@ struct GpuDeviceInfo {
     std::size_t totalGlobalMem = 0;
     std::size_t freeGlobalMem  = 0;
     bool        supportsDp4a   = false;
+    bool        supportsWmma   = false;
 };
 
 struct alignas(32) GpuMlpRequest {

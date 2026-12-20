@@ -530,7 +530,8 @@ std::string GpuEvaluator::format_gpu_info() const {
     for (const auto& d : devices)
     {
         ss << "  [" << d.deviceId << "] " << d.name << " (sm_" << d.computeMajor
-           << d.computeMinor << ", SMs=" << d.smCount << ", VRAM="
+           << d.computeMinor << ", SMs=" << d.smCount << ", WMMA="
+           << (d.supportsWmma ? "yes" : "no") << ", VRAM="
            << (d.totalGlobalMem / (1024 * 1024)) << " MiB total, "
            << (d.freeGlobalMem / (1024 * 1024)) << " MiB free)\n";
     }
@@ -668,8 +669,25 @@ std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) {
                 deltaErr = std::max(deltaErr, std::abs(deltaOut[i] - int32_t(childRefs[i])));
         }
 
+        // WMMA INT8 Tensor Core accuracy check (tile 16 copies of each FEN -> 288 >= 256)
+        int32_t wmmaErr = 0;
+        {
+            const int                  wmmaN = nFens * 16;
+            std::vector<GpuMlpRequest> wReqs(static_cast<std::size_t>(wmmaN));
+            std::vector<int32_t>       wOut(static_cast<std::size_t>(wmmaN));
+            for (int i = 0; i < nFens; ++i)
+                for (int r = 0; r < 16; ++r)
+                    wReqs[i * 16 + r] = mlpReqs[i];
+            if (!backend_.eval_batch_mlp_wmma(wReqs.data(), wmmaN, wOut.data(), err))
+                return "[ERROR] GPU WMMA benchmark failed: " + err;
+            for (int i = 0; i < nFens; ++i)
+                for (int r = 0; r < 16; ++r)
+                    wmmaErr = std::max(wmmaErr, std::abs(wOut[i * 16 + r] - int32_t(cpuRawRefs[i])));
+        }
+
         ss << "Accuracy (" << nFens << " FENs, " << children.size()
-           << " delta children): mlp_max_err=" << mlpErr << ", full_max_err=" << fullErr
+           << " delta children): mlp_max_err=" << mlpErr << ", wmma_max_err=" << wmmaErr
+           << ", full_max_err=" << fullErr
            << ", delta_max_err=" << deltaErr << ", compact_max_err=" << compactErr
            << " (raw=" << compactRawErr << ", scaled=" << compactScaledErr << ")\n";
 
@@ -727,6 +745,24 @@ std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) {
             const double usCompact = std::chrono::duration<double, std::micro>(t1 - t0).count() / Iters;
             ss << "Compact-" << CompactN << ": " << (CompactN / usCompact) << " MEval/s ("
                << usCompact << " us)\n";
+        }
+
+        {
+            constexpr int              WmmaN = 4096;
+            std::vector<GpuMlpRequest> bWmma(WmmaN);
+            std::vector<int32_t>       bOut(WmmaN);
+            for (int i = 0; i < WmmaN; ++i)
+                bWmma[i] = mlpReqs[i % nFens];
+            backend_.eval_batch_mlp_wmma(bWmma.data(), WmmaN, bOut.data(), err);
+
+            constexpr int Iters = 20;
+            const auto    t0    = std::chrono::steady_clock::now();
+            for (int it = 0; it < Iters; ++it)
+                backend_.eval_batch_mlp_wmma(bWmma.data(), WmmaN, bOut.data(), err);
+            const auto   t1     = std::chrono::steady_clock::now();
+            const double usWmma = std::chrono::duration<double, std::micro>(t1 - t0).count() / Iters;
+            ss << "WMMA-" << WmmaN << ": " << (WmmaN / usWmma) << " MEval/s (" << usWmma
+               << " us)\n";
         }
 
         if (!children.empty())

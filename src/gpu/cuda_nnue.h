@@ -81,6 +81,11 @@ class CudaNnueBackend {
                         int32_t*             outValues,
                         std::string&         errorOut);
 
+    bool eval_batch_mlp_wmma(const GpuMlpRequest* requests,
+                             int                  count,
+                             int32_t*             outValues,
+                             std::string&         errorOut);
+
     bool eval_batch_full(const GpuFullRequest* requests,
                          int                   count,
                          int32_t*              outValues,

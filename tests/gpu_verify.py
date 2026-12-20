@@ -306,18 +306,20 @@ def test_gpubench(exe: Path) -> str:
     out = run_uci_batch(exe, ["gpubench"], timeout=120.0)
     for token in [
         "mlp_max_err=0",
+        "wmma_max_err=0",
         "full_max_err=0",
         "delta_max_err=0",
         "compact_max_err=0 (raw=0, scaled=0)",
         "Compact-4096",
         "Compact-8192",
+        "WMMA-4096",
     ]:
         if token not in out:
             raise AssertionError(f"Expected bit-exact '{token}' in gpubench:\n{out}")
     lines = [
         "  " + l.strip()
         for l in out.splitlines()
-        if l.startswith(("Accuracy", "Batch ", "Compact-", "Delta "))
+        if l.startswith(("Accuracy", "Batch ", "Compact-", "WMMA-", "Delta "))
     ]
     return "\n" + "\n".join(lines)
 

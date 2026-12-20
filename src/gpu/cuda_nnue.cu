@@ -22,6 +22,7 @@
 
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
+#include <mma.h>
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,8 @@ constexpr int PERSISTENT_GRID_BLOCKS = CUDA_STREAM_POOL_SIZE;
 constexpr int PERSISTENT_SLICE_MS    = 120;
 constexpr int PIPELINE_STAGES        = 2;
 constexpr int PIPELINE_MIN_COUNT     = 1024;
+constexpr int WMMA_MIN_BATCH         = 256;
+constexpr int WMMA_TILE              = 16;
 
 constexpr uint32_t COMPACT_THREAT_DIMS = 59808u;
 constexpr uint32_t COMPACT_PP_BASE     = 59808u;
@@ -69,6 +72,7 @@ struct DeviceNetworkView {
     const int8_t*  threatAndPpWeights;
     const int32_t* fc0Biases;
     const int32_t* fc0WeightsPacked;
+    const int8_t*  fc0WeightsWmma;
     const int32_t* fc1Biases;
     const int32_t* fc1WeightsPacked;
     const int32_t* fc2Biases;
@@ -144,32 +148,15 @@ std::vector<int32_t> gather_layer_biases(const int32_t* const* srcStacks,
     return out;
 }
 
-__device__ __forceinline__ int32_t eval_mlp_warp(const DeviceNetworkView& net,
-                                                 const uint8_t*           transformed,
-                                                 int32_t                  bucket,
-                                                 int                      lane) {
-    const int32_t* in32 = reinterpret_cast<const int32_t*>(transformed);
-
-    int32_t        fc0Acc = net.fc0Biases[bucket * L2 + lane];
-    const int32_t* fc0W   = net.fc0WeightsPacked + bucket * ((L1 / 4) * L2);
-
-    for (int base = 0; base < L1 / 4; base += 32)
-    {
-        const int32_t myIn4 = in32[base + lane];
-#pragma unroll
-        for (int j = 0; j < 32; ++j)
-        {
-            const int32_t in4 = __shfl_sync(0xFFFFFFFFu, myIn4, j);
-            if (in4 != 0)
-                fc0Acc = __dp4a(fc0W[(base + j) * L2 + lane], in4, fc0Acc);
-        }
-    }
-
-    const int64_t fc0_64  = static_cast<int64_t>(fc0Acc);
-    const int64_t sqr0_64 = (fc0_64 * fc0_64) >> 21;
-    const uint32_t sqr0   = static_cast<uint32_t>(sqr0_64 > 127 ? 127 : sqr0_64);
-    const int32_t  c0     = fc0Acc >> 7;
-    const uint32_t clip0  = static_cast<uint32_t>(c0 < 0 ? 0 : (c0 > 127 ? 127 : c0));
+__device__ __forceinline__ int32_t eval_mlp_epilogue(const DeviceNetworkView& net,
+                                                     int32_t                  fc0Acc,
+                                                     int32_t                  bucket,
+                                                     int                      lane) {
+    const int64_t  fc0_64  = static_cast<int64_t>(fc0Acc);
+    const int64_t  sqr0_64 = (fc0_64 * fc0_64) >> 21;
+    const uint32_t sqr0    = static_cast<uint32_t>(sqr0_64 > 127 ? 127 : sqr0_64);
+    const int32_t  c0      = fc0Acc >> 7;
+    const uint32_t clip0   = static_cast<uint32_t>(c0 < 0 ? 0 : (c0 > 127 ? 127 : c0));
 
     const int      base4        = lane & ~3;
     const uint32_t fc0SqrPacked = __shfl_sync(0xFFFFFFFFu, sqr0, base4 + 0)
@@ -240,6 +227,30 @@ __device__ __forceinline__ int32_t eval_mlp_warp(const DeviceNetworkView& net,
         return static_cast<int32_t>((static_cast<int64_t>(fwdOut) * 600LL) / denom);
     }
     return 0;
+}
+
+__device__ __forceinline__ int32_t eval_mlp_warp(const DeviceNetworkView& net,
+                                                 const uint8_t*           transformed,
+                                                 int32_t                  bucket,
+                                                 int                      lane) {
+    const int32_t* in32 = reinterpret_cast<const int32_t*>(transformed);
+
+    int32_t        fc0Acc = net.fc0Biases[bucket * L2 + lane];
+    const int32_t* fc0W   = net.fc0WeightsPacked + bucket * ((L1 / 4) * L2);
+
+    for (int base = 0; base < L1 / 4; base += 32)
+    {
+        const int32_t myIn4 = in32[base + lane];
+#pragma unroll
+        for (int j = 0; j < 32; ++j)
+        {
+            const int32_t in4 = __shfl_sync(0xFFFFFFFFu, myIn4, j);
+            if (in4 != 0)
+                fc0Acc = __dp4a(fc0W[(base + j) * L2 + lane], in4, fc0Acc);
+        }
+    }
+
+    return eval_mlp_epilogue(net, fc0Acc, bucket, lane);
 }
 
 template<int Sign>
@@ -331,6 +342,76 @@ __global__ void nnue_mlp_warp_kernel(DeviceNetworkView    net,
     const int32_t        val = eval_mlp_warp(net, req.transformed, req.bucket, lane);
     if (lane == 0)
         outValues[posIdx] = val;
+}
+
+// Each block handles exactly WMMA_TILE (16) requests sharing the same layer-stack bucket.
+__global__ void nnue_mlp_wmma_kernel(DeviceNetworkView    net,
+                                     const GpuMlpRequest* tileRequests,
+                                     int                  tileCount,
+                                     int32_t*             outValues) {
+    const int tileIdx = blockIdx.x;
+    if (tileIdx >= tileCount)
+        return;
+
+    const int            basePos = tileIdx * WMMA_TILE;
+    const int32_t        bucket  = tileRequests[basePos].bucket;
+    const int            warpId  = threadIdx.x >> 5;
+    const int            lane    = threadIdx.x & 31;
+    __shared__ int32_t   s_fc0[WMMA_TILE][L2];
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    using namespace nvcuda::wmma;
+    __shared__ signed char s_a[WMMA_TILE][32];
+    const signed char*     wBase =
+      reinterpret_cast<const signed char*>(net.fc0WeightsWmma)
+      + std::size_t(bucket) * L2 * L1 + std::size_t(warpId) * WMMA_TILE * L1;
+
+    fragment<accumulator, 16, 16, 16, int32_t> accFrag;
+    fill_fragment(accFrag, 0);
+
+    for (int kBase = 0; kBase < L1; kBase += 32)
+    {
+        const int tid = threadIdx.x;
+        // 64 threads load 16x32 bytes (512 bytes) = 8 bytes per thread (two int32s)
+        const int row = tid >> 2;         // 0..15
+        const int col = (tid & 3) * 8;    // 0, 8, 16, 24
+        const int2 v  = *reinterpret_cast<const int2*>(&tileRequests[basePos + row].transformed[kBase + col]);
+        *reinterpret_cast<int2*>(&s_a[row][col]) = v;
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 32; ks += 16)
+        {
+            fragment<matrix_a, 16, 16, 16, signed char, row_major> aFrag;
+            fragment<matrix_b, 16, 16, 16, signed char, col_major> bFrag;
+            load_matrix_sync(aFrag, &s_a[0][ks], 32);
+            load_matrix_sync(bFrag, wBase + kBase + ks, L1);
+            mma_sync(accFrag, aFrag, bFrag, accFrag);
+        }
+        __syncthreads();
+    }
+
+    store_matrix_sync(&s_fc0[0][warpId * WMMA_TILE], accFrag, L2, mem_row_major);
+    __syncthreads();
+
+    const int32_t fc0Bias = net.fc0Biases[bucket * L2 + lane];
+    for (int m = warpId; m < WMMA_TILE; m += 2)
+    {
+        const int32_t fc0Acc = s_fc0[m][lane] + fc0Bias;
+        const int32_t val    = eval_mlp_epilogue(net, fc0Acc, bucket, lane);
+        if (lane == 0)
+            outValues[basePos + m] = val;
+    }
+#else
+    (void)s_fc0;
+    for (int m = warpId; m < WMMA_TILE; m += 2)
+    {
+        const int32_t val =
+          eval_mlp_warp(net, tileRequests[basePos + m].transformed, bucket, lane);
+        if (lane == 0)
+            outValues[basePos + m] = val;
+    }
+#endif
 }
 
 __global__ void nnue_full_eval_kernel(DeviceNetworkView     net,
@@ -897,6 +978,7 @@ struct CudaNnueBackend::Impl {
     int8_t*     d_threatAndPpWeights = nullptr;
     int32_t*    d_fc0Biases          = nullptr;
     int32_t*    d_fc0WeightsPacked   = nullptr;
+    int8_t*     d_fc0WeightsWmma     = nullptr;
     int32_t*    d_fc1Biases          = nullptr;
     int32_t*    d_fc1WeightsPacked   = nullptr;
     int32_t*    d_fc2Biases          = nullptr;
@@ -922,6 +1004,7 @@ struct CudaNnueBackend::Impl {
             d_threatAndPpWeights,
             d_fc0Biases,
             d_fc0WeightsPacked,
+            d_fc0WeightsWmma,
             d_fc1Biases,
             d_fc1WeightsPacked,
             d_fc2Biases,
@@ -941,6 +1024,7 @@ struct CudaNnueBackend::Impl {
         free_device(d_threatAndPpWeights);
         free_device(d_fc0Biases);
         free_device(d_fc0WeightsPacked);
+        free_device(d_fc0WeightsWmma);
         free_device(d_fc1Biases);
         free_device(d_fc1WeightsPacked);
         free_device(d_fc2Biases);
@@ -1079,6 +1163,7 @@ std::vector<GpuDeviceInfo> query_cuda_devices() {
 
         info.totalGlobalMem = prop.totalGlobalMem;
         info.supportsDp4a   = (prop.major > 6) || (prop.major == 6 && prop.minor >= 1);
+        info.supportsWmma   = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
 
         int prevDev = 0;
         if (cudaGetDevice(&prevDev) == cudaSuccess && cudaSetDevice(i) == cudaSuccess)
@@ -1159,6 +1244,7 @@ bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
     impl_->info.smCount        = prop.multiProcessorCount;
     impl_->info.totalGlobalMem = prop.totalGlobalMem;
     impl_->info.supportsDp4a   = supportsDp4a;
+    impl_->info.supportsWmma   = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
 
     int clockKHz = 0;
     if (cudaDeviceGetAttribute(&clockKHz, cudaDevAttrClockRate, deviceId) == cudaSuccess)
@@ -1412,6 +1498,15 @@ bool CudaNnueBackend::upload_network_raw(const int16_t*        ftBiases,
     const std::vector<int32_t> fc2W =
       pack_layer_weights(fc2Weights, storedLayerStacks, L2 * 2 + L3 * 2, 1);
 
+    std::vector<int8_t> fc0Wmma;
+    if (impl_->info.supportsWmma)
+    {
+        fc0Wmma.resize(std::size_t(storedLayerStacks) * L2 * L1);
+        for (uint32_t b = 0; b < storedLayerStacks; ++b)
+            std::memcpy(fc0Wmma.data() + std::size_t(b) * L2 * L1, fc0Weights[b],
+                        std::size_t(L2) * L1 * sizeof(int8_t));
+    }
+
     const bool ok =
       alloc_device(impl_->d_ftBiases, ftBiasesCount, "alloc ftBiases", errorOut)
       && alloc_device(impl_->d_psqWeights, psqWeightsCount, "alloc psqWeights", errorOut)
@@ -1419,6 +1514,8 @@ bool CudaNnueBackend::upload_network_raw(const int16_t*        ftBiases,
                       "alloc threatAndPpWeights", errorOut)
       && alloc_device(impl_->d_fc0Biases, fc0B.size(), "alloc fc0Biases", errorOut)
       && alloc_device(impl_->d_fc0WeightsPacked, fc0W.size(), "alloc fc0Weights", errorOut)
+      && (!impl_->info.supportsWmma
+          || alloc_device(impl_->d_fc0WeightsWmma, fc0Wmma.size(), "alloc fc0WeightsWmma", errorOut))
       && alloc_device(impl_->d_fc1Biases, fc1B.size(), "alloc fc1Biases", errorOut)
       && alloc_device(impl_->d_fc1WeightsPacked, fc1W.size(), "alloc fc1Weights", errorOut)
       && alloc_device(impl_->d_fc2Biases, fc2B.size(), "alloc fc2Biases", errorOut)
@@ -1438,6 +1535,10 @@ bool CudaNnueBackend::upload_network_raw(const int16_t*        ftBiases,
       && check_cuda(cudaMemcpy(impl_->d_fc0WeightsPacked, fc0W.data(),
                                fc0W.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
                     "copy fc0Weights", errorOut)
+      && (!impl_->info.supportsWmma
+          || check_cuda(cudaMemcpy(impl_->d_fc0WeightsWmma, fc0Wmma.data(),
+                                   fc0Wmma.size() * sizeof(int8_t), cudaMemcpyHostToDevice),
+                        "copy fc0WeightsWmma", errorOut))
       && check_cuda(cudaMemcpy(impl_->d_fc1Biases, fc1B.data(), fc1B.size() * sizeof(int32_t),
                                cudaMemcpyHostToDevice),
                     "copy fc1Biases", errorOut)
@@ -1462,7 +1563,8 @@ bool CudaNnueBackend::upload_network_raw(const int16_t*        ftBiases,
                         + threatAndPpWeightsCount * sizeof(int8_t)
                         + (fc0B.size() + fc0W.size() + fc1B.size() + fc1W.size() + fc2B.size()
                            + fc2W.size())
-                            * sizeof(int32_t);
+                            * sizeof(int32_t)
+                        + fc0Wmma.size() * sizeof(int8_t);
     impl_->networkLoaded.store(true, std::memory_order_release);
     return true;
 }
@@ -1532,6 +1634,106 @@ bool CudaNnueBackend::eval_batch_mlp(const GpuMlpRequest* requests,
         if (!Impl::drain_stage(slot, s, inflightOff[s], inflightCnt[s], outValues, nullptr,
                                "sync mlp", errorOut))
             return false;
+    }
+    return true;
+}
+
+bool CudaNnueBackend::eval_batch_mlp_wmma(const GpuMlpRequest* requests,
+                                          int                  count,
+                                          int32_t*             outValues,
+                                          std::string&         errorOut) {
+    if (impl_ == nullptr || !impl_->ensure_ready_device(errorOut))
+    {
+        if (impl_ == nullptr)
+            errorOut = "CUDA NNUE backend is not ready.";
+        return false;
+    }
+    if (count <= 0)
+        return true;
+
+    if (!impl_->info.supportsWmma || impl_->d_fc0WeightsWmma == nullptr || count < WMMA_MIN_BATCH)
+        return eval_batch_mlp(requests, count, outValues, errorOut);
+
+    // Counting-sort indices by bucket directly into pinned staging memory; route <16 tails to dp4a.
+    const int numBuckets = static_cast<int>(impl_->storedLayerStacks);
+    int       counts[MAX_LAYER_STACKS]{};
+    int       fullEnd[MAX_LAYER_STACKS]{};
+    int       cursor[MAX_LAYER_STACKS]{};
+    int       tailCursor[MAX_LAYER_STACKS]{};
+
+    for (int i = 0; i < count; ++i)
+        ++counts[std::clamp(requests[i].bucket, 0, numBuckets - 1)];
+
+    int nWmma = 0;
+    int nTail = 0;
+    for (int b = 0; b < numBuckets; ++b)
+    {
+        const int full = (counts[b] / WMMA_TILE) * WMMA_TILE;
+        cursor[b]      = nWmma;
+        fullEnd[b]     = nWmma + full;
+        tailCursor[b]  = nTail;
+        nWmma += full;
+        nTail += (counts[b] - full);
+    }
+
+    ScopedStreamSlot guard(impl_->acquire_stream_slot());
+    StreamSlot&      slot = *guard.slot;
+    if (nWmma > 0
+        && (!Impl::ensure_stage(slot.mlp[0], nWmma, "alloc wmma mlpReqs", errorOut)
+            || !Impl::ensure_stage(slot.outValues[0], nWmma, "alloc wmma outValues", errorOut)))
+        return false;
+
+    std::vector<int>           tileOrigIdx(static_cast<std::size_t>(nWmma));
+    std::vector<GpuMlpRequest> tailReqs(static_cast<std::size_t>(nTail));
+    std::vector<int>           tailOrigIdx(static_cast<std::size_t>(nTail));
+
+    for (int i = 0; i < count; ++i)
+    {
+        const int b = std::clamp(requests[i].bucket, 0, numBuckets - 1);
+        if (cursor[b] < fullEnd[b])
+        {
+            const int dst            = cursor[b]++;
+            tileOrigIdx[dst]         = i;
+            slot.mlp[0].hPtr[dst]    = requests[i];
+        }
+        else
+        {
+            const int dst      = tailCursor[b]++;
+            tailOrigIdx[dst]   = i;
+            tailReqs[dst]      = requests[i];
+        }
+    }
+
+    if (nWmma > 0)
+    {
+        const int nTiles = nWmma / WMMA_TILE;
+        if (!check_cuda(cudaMemcpyAsync(slot.mlp[0].dPtr, slot.mlp[0].hPtr,
+                                        std::size_t(nWmma) * sizeof(GpuMlpRequest),
+                                        cudaMemcpyHostToDevice, slot.streams[0]),
+                        "H2D wmma mlpReqs", errorOut))
+            return false;
+
+        nnue_mlp_wmma_kernel<<<nTiles, 64, 0, slot.streams[0]>>>(
+          impl_->network_view(), slot.mlp[0].dPtr, nTiles, slot.outValues[0].dPtr);
+        if (!check_cuda(cudaGetLastError(), "nnue_mlp_wmma_kernel launch", errorOut)
+            || !check_cuda(cudaMemcpyAsync(slot.outValues[0].hPtr, slot.outValues[0].dPtr,
+                                           std::size_t(nWmma) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, slot.streams[0]),
+                           "D2H wmma outValues", errorOut)
+            || !check_cuda(cudaStreamSynchronize(slot.streams[0]), "sync wmma", errorOut))
+            return false;
+
+        for (int i = 0; i < nWmma; ++i)
+            outValues[tileOrigIdx[i]] = slot.outValues[0].hPtr[i];
+    }
+
+    if (nTail > 0)
+    {
+        std::vector<int32_t> tailOut(static_cast<std::size_t>(nTail));
+        if (!eval_batch_mlp(tailReqs.data(), nTail, tailOut.data(), errorOut))
+            return false;
+        for (int i = 0; i < nTail; ++i)
+            outValues[tailOrigIdx[i]] = tailOut[i];
     }
     return true;
 }
