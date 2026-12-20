@@ -32,11 +32,11 @@ class GpuEvaluator;
 
 struct BatchAnalyzeOptions {
     std::string mode        = "gpu";   // "gpu", "cpu", "cpu-fresh"
-    std::string gamesFile;             // "<game_id>\t<uci_move1> <uci_move2> ..."
+    std::string gamesFile;             // .txt (UCI), .pgn (SAN), or .epd
     std::string level       = "ply1";  // "ply0" or "ply1"
     int         threads     = 16;
     int         batchSize   = 8192;
-    std::string outJsonPath;
+    std::string outJsonPath;           // .json (summary), .jsonl, or .csv
 };
 
 struct BatchAnalyzeResult {

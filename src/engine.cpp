@@ -469,7 +469,7 @@ std::string Engine::run_gpu_benchmark() const {
 std::string Engine::run_batch_analyze(const std::string& argsLine) const {
     const auto args = split_shell_args(argsLine);
     if (args.size() < 2 || args.size() > 6)
-        return "[ERROR] Usage: batch_analyze <gpu|cpu|cpu-fresh> <games_file> [ply0|ply1] [threads] [batch_size] [out_json]";
+        return "[ERROR] Usage: batch_analyze <gpu|cpu|cpu-fresh> <games_file.(txt|pgn|epd)> [ply0|ply1] [threads] [batch_size] [out.(json|jsonl|csv)]";
 
     GPU::BatchAnalyzeOptions opts;
     opts.mode      = args[0];

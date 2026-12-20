@@ -51,9 +51,37 @@ constexpr const char* StartFenStr =
   "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 constexpr std::size_t MaxAccStackSafeDepth = Eval::NNUE::AccumulatorStack::MaxSize - 12;
 
+enum class InputFormat {
+    UciTxt,
+    Pgn,
+    Epd
+};
+
+enum class OutputFormat {
+    None,
+    Json,
+    Jsonl,
+    Csv
+};
+
 struct GameRecord {
     std::string              id;
+    std::string              startFen = StartFenStr;
     std::vector<std::string> moves;
+    bool                     isSan = false;
+    bool                     isEpd = false;
+};
+
+struct RecordStats {
+    uint64_t plies          = 0;
+    uint64_t evaluatedPlies = 0;
+    uint64_t totalEvals     = 0;
+    uint64_t blunders       = 0;
+    uint64_t mistakes       = 0;
+    uint64_t inaccuracies   = 0;
+    uint64_t totalCpl       = 0;
+    int32_t  rootScore      = 0;
+    uint64_t checksum       = 0;
 };
 
 struct WorkerStats {
@@ -93,6 +121,37 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
+bool ends_with_icase(std::string_view text, std::string_view suffix) {
+    if (text.size() < suffix.size())
+        return false;
+    const std::size_t off = text.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(text[off + i]))
+            != std::tolower(static_cast<unsigned char>(suffix[i])))
+            return false;
+    }
+    return true;
+}
+
+InputFormat detect_input_format(std::string_view path) {
+    if (ends_with_icase(path, ".pgn"))
+        return InputFormat::Pgn;
+    if (ends_with_icase(path, ".epd"))
+        return InputFormat::Epd;
+    return InputFormat::UciTxt;
+}
+
+OutputFormat detect_output_format(std::string_view path) {
+    if (path.empty())
+        return OutputFormat::None;
+    if (ends_with_icase(path, ".jsonl"))
+        return OutputFormat::Jsonl;
+    if (ends_with_icase(path, ".csv"))
+        return OutputFormat::Csv;
+    return OutputFormat::Json;
+}
+
 uint64_t splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -109,6 +168,12 @@ uint64_t hash_ply1(uint64_t gameIdx, int ply, int32_t bestScore, int32_t playedS
     uint64_t h = splitmix64((gameIdx << 20) ^ static_cast<uint64_t>(ply));
     h          = splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(bestScore)));
     return splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(playedScore)));
+}
+
+std::string format_hex64(uint64_t value) {
+    std::ostringstream ss;
+    ss << "0x" << std::hex << std::setw(16) << std::setfill('0') << value;
+    return ss.str();
 }
 
 int32_t static_material_eval(const Position& pos) {
@@ -158,12 +223,137 @@ Move find_uci_move(const Position& pos, std::string_view sv, const MoveList<ALL>
     return Move::none();
 }
 
+PieceType char_to_piece_type(char c) {
+    switch (c)
+    {
+        case 'N': return KNIGHT;
+        case 'B': return BISHOP;
+        case 'R': return ROOK;
+        case 'Q': return QUEEN;
+        case 'K': return KING;
+        default: return NO_PIECE_TYPE;
+    }
+}
+
+Move find_san_move(const Position& pos, std::string_view raw, const MoveList<ALL>& moves) {
+    while (!raw.empty() && (raw.back() == '+' || raw.back() == '#' || raw.back() == '!' || raw.back() == '?'))
+        raw.remove_suffix(1);
+    if (raw.empty())
+        return Move::none();
+
+    if (raw == "O-O" || raw == "0-0")
+    {
+        for (const Move m : moves)
+            if (m.type_of() == CASTLING && m.to_sq() > m.from_sq())
+                return m;
+        return Move::none();
+    }
+    if (raw == "O-O-O" || raw == "0-0-0")
+    {
+        for (const Move m : moves)
+            if (m.type_of() == CASTLING && m.to_sq() < m.from_sq())
+                return m;
+        return Move::none();
+    }
+
+    PieceType promoPt = NO_PIECE_TYPE;
+    const std::size_t eqPos = raw.find('=');
+    if (eqPos != std::string_view::npos)
+    {
+        if (eqPos + 1 >= raw.size())
+            return Move::none();
+        promoPt = char_to_piece_type(static_cast<char>(std::toupper(static_cast<unsigned char>(raw[eqPos + 1]))));
+        if (promoPt == NO_PIECE_TYPE || promoPt == KING)
+            return Move::none();
+        raw = raw.substr(0, eqPos);
+    }
+
+    PieceType pt = PAWN;
+    if (!raw.empty() && std::isupper(static_cast<unsigned char>(raw[0])))
+    {
+        pt = char_to_piece_type(raw[0]);
+        if (pt == NO_PIECE_TYPE)
+            return Move::none();
+        raw.remove_prefix(1);
+    }
+
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    for (char c : raw)
+        if (c != 'x' && c != 'X')
+            cleaned.push_back(c);
+
+    if (cleaned.size() < 2)
+        return Move::none();
+    const char dstFileCh = cleaned[cleaned.size() - 2];
+    const char dstRankCh = cleaned[cleaned.size() - 1];
+    if (dstFileCh < 'a' || dstFileCh > 'h' || dstRankCh < '1' || dstRankCh > '8')
+        return Move::none();
+
+    const Square toSq   = make_square(File(dstFileCh - 'a'), Rank(dstRankCh - '1'));
+    int          disF   = -1;
+    int          disR   = -1;
+    for (std::size_t i = 0; i + 2 < cleaned.size(); ++i)
+    {
+        const char ch = cleaned[i];
+        if (ch >= 'a' && ch <= 'h')
+            disF = ch - 'a';
+        else if (ch >= '1' && ch <= '8')
+            disR = ch - '1';
+    }
+
+    for (const Move m : moves)
+    {
+        if (m.to_sq() != toSq || type_of(pos.moved_piece(m)) != pt)
+            continue;
+        if (disF >= 0 && int(file_of(m.from_sq())) != disF)
+            continue;
+        if (disR >= 0 && int(rank_of(m.from_sq())) != disR)
+            continue;
+        if (promoPt != NO_PIECE_TYPE)
+        {
+            if (m.type_of() == PROMOTION && m.promotion_type() == promoPt)
+                return m;
+        }
+        else if (m.type_of() != PROMOTION)
+        {
+            return m;
+        }
+    }
+    return Move::none();
+}
+
+Move find_game_move(const Position& pos, const GameRecord& game, std::string_view token, const MoveList<ALL>& moves) {
+    return game.isSan ? find_san_move(pos, token, moves) : find_uci_move(pos, token, moves);
+}
+
+void record_ply0_score(WorkerStats& stats,
+                       RecordStats* recStats,
+                       uint64_t     gameIdx,
+                       int          ply,
+                       int32_t      score) {
+    const uint64_t h = hash_ply0(gameIdx, ply, score);
+    ++stats.evaluatedPlies;
+    ++stats.totalEvals;
+    stats.checksum += h;
+    if (recStats != nullptr)
+    {
+        ++recStats->evaluatedPlies;
+        ++recStats->totalEvals;
+        recStats->checksum += h;
+        if (ply == 0)
+            recStats->rootScore = score;
+    }
+}
+
 void record_ply1_scores(WorkerStats& stats,
+                        RecordStats* recStats,
                         uint64_t     gameIdx,
                         int          ply,
                         int32_t      bestScore,
                         int32_t      playedScore) {
-    const int32_t cpl = std::max<int32_t>(0, bestScore - playedScore);
+    const int32_t  cpl = std::max<int32_t>(0, bestScore - playedScore);
+    const uint64_t h   = hash_ply1(gameIdx, ply, bestScore, playedScore);
     stats.totalCpl += static_cast<uint64_t>(cpl);
     if (cpl >= 200)
         ++stats.blunders;
@@ -172,19 +362,208 @@ void record_ply1_scores(WorkerStats& stats,
     else if (cpl >= 50)
         ++stats.inaccuracies;
     ++stats.evaluatedPlies;
-    stats.checksum += hash_ply1(gameIdx, ply, bestScore, playedScore);
+    stats.checksum += h;
+
+    if (recStats != nullptr)
+    {
+        recStats->totalCpl += static_cast<uint64_t>(cpl);
+        if (cpl >= 200)
+            ++recStats->blunders;
+        else if (cpl >= 100)
+            ++recStats->mistakes;
+        else if (cpl >= 50)
+            ++recStats->inaccuracies;
+        ++recStats->evaluatedPlies;
+        recStats->checksum += h;
+        if (ply == 0)
+            recStats->rootScore = bestScore;
+    }
 }
 
-bool load_games_file(const std::string&       path,
-                     std::vector<GameRecord>& outGames,
-                     std::string&             errorOut) {
-    std::ifstream in(path);
-    if (!in)
-    {
-        errorOut = "Failed to open games file: " + path;
-        return false;
-    }
+bool is_pgn_result_token(std::string_view tok) {
+    return tok == "1-0" || tok == "0-1" || tok == "1/2-1/2" || tok == "*";
+}
 
+bool is_move_number_token(std::string_view tok) {
+    if (tok.empty() || !std::isdigit(static_cast<unsigned char>(tok[0])))
+        return false;
+    std::size_t i = 0;
+    while (i < tok.size() && std::isdigit(static_cast<unsigned char>(tok[i])))
+        ++i;
+    while (i < tok.size() && tok[i] == '.')
+        ++i;
+    return i == tok.size();
+}
+
+void parse_pgn_movetext(std::string_view text, std::vector<std::string>& outMoves) {
+    int         ravDepth = 0;
+    std::size_t i        = 0;
+    while (i < text.size())
+    {
+        const char ch = text[i];
+        if (ch == '{')
+        {
+            const std::size_t end = text.find('}', i + 1);
+            i                     = (end == std::string_view::npos) ? text.size() : end + 1;
+            continue;
+        }
+        if (ch == ';')
+        {
+            const std::size_t end = text.find('\n', i + 1);
+            i                     = (end == std::string_view::npos) ? text.size() : end + 1;
+            continue;
+        }
+        if (ch == '(')
+        {
+            ++ravDepth;
+            ++i;
+            continue;
+        }
+        if (ch == ')')
+        {
+            if (ravDepth > 0)
+                --ravDepth;
+            ++i;
+            continue;
+        }
+        if (ravDepth > 0 || std::isspace(static_cast<unsigned char>(ch)))
+        {
+            ++i;
+            continue;
+        }
+        std::size_t end = i;
+        while (end < text.size() && !std::isspace(static_cast<unsigned char>(text[end]))
+               && text[end] != '{' && text[end] != '}' && text[end] != '(' && text[end] != ')'
+               && text[end] != ';')
+            ++end;
+
+        const std::string_view tok = text.substr(i, end - i);
+        i                          = end;
+        if (tok.empty() || tok[0] == '$' || is_move_number_token(tok) || is_pgn_result_token(tok))
+            continue;
+        outMoves.emplace_back(tok);
+    }
+}
+
+bool parse_pgn_tag(const std::string& line, std::string& keyOut, std::string& valOut) {
+    if (line.size() < 5 || line[0] != '[' || line.back() != ']')
+        return false;
+    const std::size_t sp = line.find(' ');
+    if (sp == std::string::npos || sp <= 1)
+        return false;
+    const std::size_t q1 = line.find('"', sp);
+    const std::size_t q2 = line.rfind('"');
+    if (q1 == std::string::npos || q2 == std::string::npos || q2 <= q1)
+        return false;
+    keyOut = line.substr(1, sp - 1);
+    valOut = line.substr(q1 + 1, q2 - q1 - 1);
+    return true;
+}
+
+void finalize_pgn_game(std::string&             id,
+                       std::string&             variant,
+                       std::string&             fen,
+                       std::string&             movetext,
+                       std::size_t              gameSeq,
+                       std::vector<GameRecord>& outGames) {
+    const std::string varLower = to_lower_ascii(variant);
+    const bool        validVar = varLower.empty() || varLower == "standard";
+    if (validVar && !movetext.empty())
+    {
+        GameRecord rec;
+        rec.id       = id.empty() ? ("pgn_" + std::to_string(gameSeq)) : id;
+        rec.startFen = fen.empty() ? std::string(StartFenStr) : fen;
+        rec.isSan    = true;
+        parse_pgn_movetext(movetext, rec.moves);
+        if (!rec.moves.empty())
+            outGames.push_back(std::move(rec));
+    }
+    id.clear();
+    variant.clear();
+    fen.clear();
+    movetext.clear();
+}
+
+bool load_pgn_file(std::ifstream& in, std::vector<GameRecord>& outGames) {
+    std::string line, id, variant, fen, movetext;
+    bool        inMoves = false;
+    std::size_t seq     = 0;
+
+    while (std::getline(in, line))
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.empty())
+            continue;
+
+        std::string key, val;
+        if (parse_pgn_tag(line, key, val))
+        {
+            if (inMoves)
+            {
+                finalize_pgn_game(id, variant, fen, movetext, seq++, outGames);
+                inMoves = false;
+            }
+            const std::string kLow = to_lower_ascii(key);
+            if (kLow == "gameid" || (kLow == "event" && id.empty()))
+                id = val;
+            else if (kLow == "variant")
+                variant = val;
+            else if (kLow == "fen")
+                fen = val;
+        }
+        else
+        {
+            inMoves = true;
+            movetext.append(line);
+            movetext.push_back('\n');
+        }
+    }
+    if (inMoves)
+        finalize_pgn_game(id, variant, fen, movetext, seq++, outGames);
+    return !outGames.empty();
+}
+
+bool load_epd_file(std::ifstream& in, std::vector<GameRecord>& outGames) {
+    std::string line;
+    std::size_t idx = 0;
+    while (std::getline(in, line))
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        std::size_t start = 0;
+        while (start < line.size() && std::isspace(static_cast<unsigned char>(line[start])))
+            ++start;
+        if (start >= line.size() || line[start] == '#' || line[start] == ';')
+            continue;
+
+        std::istringstream       ss(line.substr(start));
+        std::vector<std::string> fields;
+        std::string              tok;
+        for (int f = 0; f < 4 && (ss >> tok); ++f)
+            fields.push_back(std::move(tok));
+        if (fields.size() < 4)
+            continue;
+
+        GameRecord rec;
+        rec.startFen = fields[0] + " " + fields[1] + " " + fields[2] + " " + fields[3] + " 0 1";
+        rec.isEpd    = true;
+        rec.id       = "epd_" + std::to_string(idx);
+
+        const std::size_t idPos = line.find("id \"", start);
+        if (idPos != std::string::npos)
+        {
+            const std::size_t endQ = line.find('"', idPos + 4);
+            if (endQ != std::string::npos)
+                rec.id = line.substr(idPos + 4, endQ - (idPos + 4));
+        }
+        outGames.push_back(std::move(rec));
+        ++idx;
+    }
+    return !outGames.empty();
+}
+
+bool load_uci_txt_file(std::ifstream& in, std::vector<GameRecord>& outGames) {
     std::string line;
     std::size_t lineIdx = 0;
     while (std::getline(in, line))
@@ -224,13 +603,31 @@ bool load_games_file(const std::string&       path,
         outGames.push_back(std::move(rec));
         ++lineIdx;
     }
+    return !outGames.empty();
+}
 
-    if (outGames.empty())
+bool load_games_file(const std::string&       path,
+                     std::vector<GameRecord>& outGames,
+                     std::string&             errorOut) {
+    std::ifstream in(path);
+    if (!in)
     {
-        errorOut = "No games found in file: " + path;
+        errorOut = "Failed to open games file: " + path;
         return false;
     }
-    return true;
+
+    const InputFormat fmt = detect_input_format(path);
+    bool              ok  = false;
+    if (fmt == InputFormat::Pgn)
+        ok = load_pgn_file(in, outGames);
+    else if (fmt == InputFormat::Epd)
+        ok = load_epd_file(in, outGames);
+    else
+        ok = load_uci_txt_file(in, outGames);
+
+    if (!ok)
+        errorOut = "No valid games or positions found in file: " + path;
+    return ok;
 }
 
 Value eval_cpu_position(const Eval::NNUE::Network&     net,
@@ -251,7 +648,8 @@ int32_t eval_in_check_child_cpu(const Eval::NNUE::Network&     net,
                                 Eval::NNUE::AccumulatorStack&  accStack,
                                 Eval::NNUE::AccumulatorCaches& caches,
                                 bool                           fresh,
-                                WorkerStats&                   stats) {
+                                WorkerStats&                   stats,
+                                RecordStats*                   recStats) {
     const MoveList<ALL> evasions(childPos);
     if (evasions.size() == 0)
         return VALUE_MATE - 1;
@@ -267,6 +665,8 @@ int32_t eval_in_check_child_cpu(const Eval::NNUE::Network&     net,
         {
             usScore = eval_cpu_position(net, childPos, accStack, caches, fresh);
             ++stats.totalEvals;
+            if (recStats != nullptr)
+                ++recStats->totalEvals;
         }
         else if (MoveList<ALL>(childPos).size() == 0)
         {
@@ -291,26 +691,36 @@ void run_cpu_game_ply0(uint64_t                       gameIdx,
                        Eval::NNUE::AccumulatorStack&  accStack,
                        Eval::NNUE::AccumulatorCaches& caches,
                        bool                           fresh,
-                       WorkerStats&                   stats) {
+                       WorkerStats&                   stats,
+                       RecordStats*                   recStats) {
     accStack.reset();
-    pos.set(StartFenStr, false);
-    std::size_t accDepth = 0;
+    pos.set(game.startFen, false);
 
+    if (game.isEpd)
+    {
+        ++stats.totalPlies;
+        if (recStats != nullptr)
+            ++recStats->plies;
+        if (!pos.checkers())
+            record_ply0_score(stats, recStats, gameIdx, 0,
+                              static_cast<int32_t>(eval_cpu_position(net, pos, accStack, caches, fresh)));
+        return;
+    }
+
+    std::size_t accDepth = 0;
     for (std::size_t ply = 0; ply < game.moves.size(); ++ply)
     {
         const MoveList<ALL> legalMoves(pos);
-        const Move          played = find_uci_move(pos, game.moves[ply], legalMoves);
+        const Move          played = find_game_move(pos, game, game.moves[ply], legalMoves);
         if (played == Move::none())
             break;
 
         ++stats.totalPlies;
+        if (recStats != nullptr)
+            ++recStats->plies;
         if (!pos.checkers())
-        {
-            const Value v = eval_cpu_position(net, pos, accStack, caches, fresh);
-            ++stats.evaluatedPlies;
-            ++stats.totalEvals;
-            stats.checksum += hash_ply0(gameIdx, static_cast<int>(ply), static_cast<int32_t>(v));
-        }
+            record_ply0_score(stats, recStats, gameIdx, static_cast<int>(ply),
+                              static_cast<int32_t>(eval_cpu_position(net, pos, accStack, caches, fresh)));
 
         if (accDepth >= MaxAccStackSafeDepth)
         {
@@ -323,6 +733,55 @@ void run_cpu_game_ply0(uint64_t                       gameIdx,
     }
 }
 
+void eval_cpu_ply1_node(uint64_t                       gameIdx,
+                        int                            ply,
+                        Move                           played,
+                        bool                           hasPlayed,
+                        const Eval::NNUE::Network&     net,
+                        Position&                      pos,
+                        const MoveList<ALL>&           legalMoves,
+                        Eval::NNUE::AccumulatorStack&  accStack,
+                        Eval::NNUE::AccumulatorCaches& caches,
+                        bool                           fresh,
+                        WorkerStats&                   stats,
+                        RecordStats*                   recStats) {
+    if (legalMoves.size() == 0)
+        return;
+
+    int32_t bestScore   = -VALUE_INFINITE;
+    int32_t playedScore = 0;
+
+    for (const Move m : legalMoves)
+    {
+        Dirties& d = accStack.push(pos);
+        pos.do_move(m, pos.gives_check(m), d);
+
+        int32_t moveScore = 0;
+        if (!pos.checkers())
+        {
+            moveScore = -eval_cpu_position(net, pos, accStack, caches, fresh);
+            ++stats.totalEvals;
+            if (recStats != nullptr)
+                ++recStats->totalEvals;
+        }
+        else
+        {
+            ++stats.inCheckChildren;
+            moveScore = eval_in_check_child_cpu(net, pos, accStack, caches, fresh, stats, recStats);
+        }
+
+        bestScore = std::max(bestScore, moveScore);
+        if (hasPlayed && m == played)
+            playedScore = moveScore;
+
+        accStack.pop();
+        pos.undo_move(m);
+    }
+
+    record_ply1_scores(stats, recStats, gameIdx, ply, bestScore,
+                       hasPlayed ? playedScore : bestScore);
+}
+
 void run_cpu_game_ply1(uint64_t                       gameIdx,
                        const GameRecord&              game,
                        const Eval::NNUE::Network&     net,
@@ -330,51 +789,35 @@ void run_cpu_game_ply1(uint64_t                       gameIdx,
                        Eval::NNUE::AccumulatorStack&  accStack,
                        Eval::NNUE::AccumulatorCaches& caches,
                        bool                           fresh,
-                       WorkerStats&                   stats) {
+                       WorkerStats&                   stats,
+                       RecordStats*                   recStats) {
     accStack.reset();
-    pos.set(StartFenStr, false);
-    std::size_t accDepth = 0;
+    pos.set(game.startFen, false);
 
+    if (game.isEpd)
+    {
+        const MoveList<ALL> legalMoves(pos);
+        ++stats.totalPlies;
+        if (recStats != nullptr)
+            ++recStats->plies;
+        eval_cpu_ply1_node(gameIdx, 0, Move::none(), false, net, pos, legalMoves, accStack, caches,
+                           fresh, stats, recStats);
+        return;
+    }
+
+    std::size_t accDepth = 0;
     for (std::size_t ply = 0; ply < game.moves.size(); ++ply)
     {
         const MoveList<ALL> legalMoves(pos);
-        const Move          played = find_uci_move(pos, game.moves[ply], legalMoves);
+        const Move          played = find_game_move(pos, game, game.moves[ply], legalMoves);
         if (played == Move::none())
             break;
 
         ++stats.totalPlies;
-        if (legalMoves.size() > 0)
-        {
-            int32_t bestScore   = -VALUE_INFINITE;
-            int32_t playedScore = 0;
-
-            for (const Move m : legalMoves)
-            {
-                Dirties& d = accStack.push(pos);
-                pos.do_move(m, pos.gives_check(m), d);
-
-                int32_t moveScore = 0;
-                if (!pos.checkers())
-                {
-                    moveScore = -eval_cpu_position(net, pos, accStack, caches, fresh);
-                    ++stats.totalEvals;
-                }
-                else
-                {
-                    ++stats.inCheckChildren;
-                    moveScore = eval_in_check_child_cpu(net, pos, accStack, caches, fresh, stats);
-                }
-
-                bestScore = std::max(bestScore, moveScore);
-                if (m == played)
-                    playedScore = moveScore;
-
-                accStack.pop();
-                pos.undo_move(m);
-            }
-
-            record_ply1_scores(stats, gameIdx, static_cast<int>(ply), bestScore, playedScore);
-        }
+        if (recStats != nullptr)
+            ++recStats->plies;
+        eval_cpu_ply1_node(gameIdx, static_cast<int>(ply), played, true, net, pos, legalMoves,
+                           accStack, caches, fresh, stats, recStats);
 
         if (accDepth >= MaxAccStackSafeDepth)
         {
@@ -392,7 +835,8 @@ void cpu_worker_loop(const std::vector<GameRecord>& games,
                      const Eval::NNUE::Network&     net,
                      bool                           isPly1,
                      bool                           fresh,
-                     WorkerStats&                   outStats) {
+                     WorkerStats&                   outStats,
+                     std::vector<RecordStats>*      perRecord) {
     auto pos      = std::make_unique<Position>();
     auto accStack = std::make_unique<Eval::NNUE::AccumulatorStack>();
     auto caches   = std::make_unique<Eval::NNUE::AccumulatorCaches>(net);
@@ -403,10 +847,11 @@ void cpu_worker_loop(const std::vector<GameRecord>& games,
         if (gIdx >= games.size())
             break;
 
+        RecordStats* rs = perRecord != nullptr ? &(*perRecord)[gIdx] : nullptr;
         if (isPly1)
-            run_cpu_game_ply1(gIdx, games[gIdx], net, *pos, *accStack, *caches, fresh, outStats);
+            run_cpu_game_ply1(gIdx, games[gIdx], net, *pos, *accStack, *caches, fresh, outStats, rs);
         else
-            run_cpu_game_ply0(gIdx, games[gIdx], net, *pos, *accStack, *caches, fresh, outStats);
+            run_cpu_game_ply0(gIdx, games[gIdx], net, *pos, *accStack, *caches, fresh, outStats, rs);
     }
 }
 
@@ -415,6 +860,7 @@ void cpu_worker_loop(const std::vector<GameRecord>& games,
 struct PendingPly {
     uint64_t gameIdx     = 0;
     int      ply         = 0;
+    bool     hasPlayed   = true;
     int      remaining   = 0;
     int32_t  bestScore   = -VALUE_INFINITE;
     int32_t  playedScore = 0;
@@ -461,11 +907,13 @@ class GpuPly0Batcher {
     GpuPly0Batcher(const Eval::NNUE::Network& net,
                    GpuEvaluator&              gpu,
                    int                        batchSize,
-                   WorkerStats&               stats) :
+                   WorkerStats&               stats,
+                   std::vector<RecordStats>*  perRecord) :
         net_(net),
         gpu_(gpu),
         batchSize_(batchSize),
-        stats_(stats) {
+        stats_(stats),
+        perRecord_(perRecord) {
         positions_.reserve(batchSize);
         metas_.reserve(batchSize);
         outScaled_.resize(batchSize);
@@ -497,10 +945,9 @@ class GpuPly0Batcher {
 
         for (int i = 0; i < cnt; ++i)
         {
-            ++stats_.evaluatedPlies;
-            ++stats_.totalEvals;
-            stats_.checksum +=
-              hash_ply0(metas_[i].gameIdx, metas_[i].ply, static_cast<int32_t>(outScaled_[i]));
+            RecordStats* rs = perRecord_ != nullptr ? &(*perRecord_)[metas_[i].gameIdx] : nullptr;
+            record_ply0_score(stats_, rs, metas_[i].gameIdx, metas_[i].ply,
+                              static_cast<int32_t>(outScaled_[i]));
         }
         positions_.clear();
         metas_.clear();
@@ -516,6 +963,7 @@ class GpuPly0Batcher {
     GpuEvaluator&                   gpu_;
     int                             batchSize_;
     WorkerStats&                    stats_;
+    std::vector<RecordStats>*       perRecord_;
     std::vector<GpuCompactPosition> positions_;
     std::vector<Meta>               metas_;
     std::vector<Value>              outScaled_;
@@ -526,29 +974,32 @@ class GpuPly1Batcher {
     GpuPly1Batcher(const Eval::NNUE::Network& net,
                    GpuEvaluator&              gpu,
                    int                        batchSize,
-                   WorkerStats&               stats) :
+                   WorkerStats&               stats,
+                   std::vector<RecordStats>*  perRecord) :
         net_(net),
         gpu_(gpu),
         batchSize_(batchSize),
-        stats_(stats) {
+        stats_(stats),
+        perRecord_(perRecord) {
         positions_.reserve(batchSize);
         items_.reserve(batchSize);
         outScaled_.resize(batchSize);
     }
 
-    bool process_ply(Position& pos, uint64_t gameIdx, int ply, Move played) {
+    bool process_ply(Position& pos, uint64_t gameIdx, int ply, Move played, bool hasPlayed) {
         const MoveList<ALL> legalMoves(pos);
         if (legalMoves.size() == 0)
             return true;
 
-        const std::size_t plySlot = alloc_slot(plySlots_, freePlySlots_);
+        const std::size_t plySlot    = alloc_slot(plySlots_, freePlySlots_);
         plySlots_[plySlot].gameIdx   = gameIdx;
         plySlots_[plySlot].ply       = ply;
-        plySlots_[plySlot].remaining = 1;  // Sentinel while iterating legalMoves
+        plySlots_[plySlot].hasPlayed = hasPlayed;
+        plySlots_[plySlot].remaining = 1;
 
         for (const Move m : legalMoves)
         {
-            const bool isPlayed = (m == played);
+            const bool isPlayed = hasPlayed && (m == played);
             pos.do_move(m);
 
             if (!pos.checkers())
@@ -579,11 +1030,7 @@ class GpuPly1Batcher {
         }
 
         if (--plySlots_[plySlot].remaining == 0)
-        {
-            const PendingPly& pp = plySlots_[plySlot];
-            record_ply1_scores(stats_, pp.gameIdx, pp.ply, pp.bestScore, pp.playedScore);
-            release_slot(plySlots_, freePlySlots_, plySlot);
-        }
+            complete_ply_slot(plySlot);
         return true;
     }
 
@@ -609,12 +1056,16 @@ class GpuPly1Batcher {
             const int32_t    val  = static_cast<int32_t>(outScaled_[i]);
             if (!item.isEvasion)
             {
+                if (perRecord_ != nullptr)
+                    ++(*perRecord_)[plySlots_[item.targetSlot].gameIdx].totalEvals;
                 apply_ply_child_score(item.targetSlot, item.isPlayed, -val);
             }
             else
             {
                 PendingEvasion& ev = evasionSlots_[item.targetSlot];
-                ev.minUsScore      = std::min(ev.minUsScore, val);
+                if (perRecord_ != nullptr)
+                    ++(*perRecord_)[plySlots_[ev.plySlot].gameIdx].totalEvals;
+                ev.minUsScore = std::min(ev.minUsScore, val);
                 if (--ev.remaining == 0)
                 {
                     apply_ply_child_score(ev.plySlot, ev.isPlayed, ev.minUsScore);
@@ -629,16 +1080,21 @@ class GpuPly1Batcher {
     }
 
    private:
+    void complete_ply_slot(std::size_t plySlot) {
+        const PendingPly& pp = plySlots_[plySlot];
+        RecordStats*      rs = perRecord_ != nullptr ? &(*perRecord_)[pp.gameIdx] : nullptr;
+        record_ply1_scores(stats_, rs, pp.gameIdx, pp.ply, pp.bestScore,
+                           pp.hasPlayed ? pp.playedScore : pp.bestScore);
+        release_slot(plySlots_, freePlySlots_, plySlot);
+    }
+
     void apply_ply_child_score(std::size_t plySlot, bool isPlayed, int32_t score) {
         PendingPly& pp = plySlots_[plySlot];
         pp.bestScore   = std::max(pp.bestScore, score);
         if (isPlayed)
             pp.playedScore = score;
         if (--pp.remaining == 0)
-        {
-            record_ply1_scores(stats_, pp.gameIdx, pp.ply, pp.bestScore, pp.playedScore);
-            release_slot(plySlots_, freePlySlots_, plySlot);
-        }
+            complete_ply_slot(plySlot);
     }
 
     bool handle_in_check_child(Position& childPos, std::size_t plySlot, bool isPlayed) {
@@ -652,7 +1108,7 @@ class GpuPly1Batcher {
             return true;
         }
 
-        const std::size_t evSlot = alloc_slot(evasionSlots_, freeEvasionSlots_);
+        const std::size_t evSlot       = alloc_slot(evasionSlots_, freeEvasionSlots_);
         evasionSlots_[evSlot].plySlot  = plySlot;
         evasionSlots_[evSlot].isPlayed = isPlayed;
         ++plySlots_[plySlot].remaining;
@@ -694,6 +1150,7 @@ class GpuPly1Batcher {
     GpuEvaluator&                   gpu_;
     int                             batchSize_;
     WorkerStats&                    stats_;
+    std::vector<RecordStats>*       perRecord_;
     std::vector<GpuCompactPosition> positions_;
     std::vector<BatchItem>          items_;
     std::vector<Value>              outScaled_;
@@ -709,28 +1166,42 @@ void gpu_worker_loop(const std::vector<GameRecord>& games,
                      GpuEvaluator&                  gpu,
                      bool                           isPly1,
                      int                            batchSize,
-                     WorkerStats&                   outStats) {
+                     WorkerStats&                   outStats,
+                     std::vector<RecordStats>*      perRecord) {
     auto pos = std::make_unique<Position>();
 
     if (isPly1)
     {
-        GpuPly1Batcher batcher(net, gpu, batchSize, outStats);
+        GpuPly1Batcher batcher(net, gpu, batchSize, outStats, perRecord);
         for (;;)
         {
             const std::size_t gIdx = nextGame.fetch_add(1, std::memory_order_relaxed);
             if (gIdx >= games.size())
                 break;
 
-            pos->set(StartFenStr, false);
-            for (std::size_t ply = 0; ply < games[gIdx].moves.size(); ++ply)
+            const GameRecord& game = games[gIdx];
+            pos->set(game.startFen, false);
+            if (game.isEpd)
+            {
+                ++outStats.totalPlies;
+                if (perRecord != nullptr)
+                    ++(*perRecord)[gIdx].plies;
+                if (!batcher.process_ply(*pos, gIdx, 0, Move::none(), false))
+                    return;
+                continue;
+            }
+
+            for (std::size_t ply = 0; ply < game.moves.size(); ++ply)
             {
                 const MoveList<ALL> legalMoves(*pos);
-                const Move          played = find_uci_move(*pos, games[gIdx].moves[ply], legalMoves);
+                const Move          played = find_game_move(*pos, game, game.moves[ply], legalMoves);
                 if (played == Move::none())
                     break;
 
                 ++outStats.totalPlies;
-                if (!batcher.process_ply(*pos, gIdx, static_cast<int>(ply), played))
+                if (perRecord != nullptr)
+                    ++(*perRecord)[gIdx].plies;
+                if (!batcher.process_ply(*pos, gIdx, static_cast<int>(ply), played, true))
                     return;
 
                 pos->do_move(played);
@@ -740,27 +1211,37 @@ void gpu_worker_loop(const std::vector<GameRecord>& games,
     }
     else
     {
-        GpuPly0Batcher batcher(net, gpu, batchSize, outStats);
+        GpuPly0Batcher batcher(net, gpu, batchSize, outStats, perRecord);
         for (;;)
         {
             const std::size_t gIdx = nextGame.fetch_add(1, std::memory_order_relaxed);
             if (gIdx >= games.size())
                 break;
 
-            pos->set(StartFenStr, false);
-            for (std::size_t ply = 0; ply < games[gIdx].moves.size(); ++ply)
+            const GameRecord& game = games[gIdx];
+            pos->set(game.startFen, false);
+            if (game.isEpd)
+            {
+                ++outStats.totalPlies;
+                if (perRecord != nullptr)
+                    ++(*perRecord)[gIdx].plies;
+                if (!pos->checkers() && !batcher.push(*pos, gIdx, 0))
+                    return;
+                continue;
+            }
+
+            for (std::size_t ply = 0; ply < game.moves.size(); ++ply)
             {
                 const MoveList<ALL> legalMoves(*pos);
-                const Move          played = find_uci_move(*pos, games[gIdx].moves[ply], legalMoves);
+                const Move          played = find_game_move(*pos, game, game.moves[ply], legalMoves);
                 if (played == Move::none())
                     break;
 
                 ++outStats.totalPlies;
-                if (!pos->checkers())
-                {
-                    if (!batcher.push(*pos, gIdx, static_cast<int>(ply)))
-                        return;
-                }
+                if (perRecord != nullptr)
+                    ++(*perRecord)[gIdx].plies;
+                if (!pos->checkers() && !batcher.push(*pos, gIdx, static_cast<int>(ply)))
+                    return;
 
                 pos->do_move(played);
             }
@@ -783,6 +1264,20 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+std::string csv_escape(const std::string& s) {
+    if (s.find_first_of(",\"\n\r") == std::string::npos)
+        return s;
+    std::string out = "\"";
+    for (char c : s)
+    {
+        if (c == '"')
+            out.push_back('"');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
 bool write_json_summary(const std::string& path, const BatchAnalyzeResult& r, std::string& errOut) {
     std::ofstream out(path);
     if (!out)
@@ -790,9 +1285,6 @@ bool write_json_summary(const std::string& path, const BatchAnalyzeResult& r, st
         errOut = "Failed to write JSON summary to: " + path;
         return false;
     }
-
-    std::ostringstream hexSs;
-    hexSs << "0x" << std::hex << std::setw(16) << std::setfill('0') << r.checksum;
 
     out << std::fixed << std::setprecision(4);
     out << "{\n"
@@ -819,8 +1311,82 @@ bool write_json_summary(const std::string& path, const BatchAnalyzeResult& r, st
         << "  \"elapsedMs\": " << r.elapsedMs << ",\n"
         << "  \"mevalsPerSec\": " << r.mevalsPerSec << ",\n"
         << "  \"checksum\": " << r.checksum << ",\n"
-        << "  \"checksumHex\": \"" << hexSs.str() << "\"\n"
+        << "  \"checksumHex\": \"" << format_hex64(r.checksum) << "\"\n"
         << "}\n";
+    return true;
+}
+
+bool write_jsonl_output(const std::string&              path,
+                        const std::vector<GameRecord>&  games,
+                        const std::vector<RecordStats>& records,
+                        const BatchAnalyzeResult&       r,
+                        std::string&                    errOut) {
+    std::ofstream out(path);
+    if (!out)
+    {
+        errOut = "Failed to write JSONL output to: " + path;
+        return false;
+    }
+
+    out << std::fixed << std::setprecision(4);
+    for (std::size_t i = 0; i < games.size(); ++i)
+    {
+        const RecordStats& rs     = records[i];
+        const double       avgCpl = rs.evaluatedPlies > 0
+                                    ? static_cast<double>(rs.totalCpl) / rs.evaluatedPlies
+                                    : 0.0;
+        out << "{\"type\":\"record\",\"id\":\"" << json_escape(games[i].id)
+            << "\",\"plies\":" << rs.plies
+            << ",\"evaluatedPlies\":" << rs.evaluatedPlies
+            << ",\"totalEvals\":" << rs.totalEvals
+            << ",\"blunders\":" << rs.blunders
+            << ",\"mistakes\":" << rs.mistakes
+            << ",\"inaccuracies\":" << rs.inaccuracies
+            << ",\"totalCpl\":" << rs.totalCpl
+            << ",\"avgCpl\":" << avgCpl
+            << ",\"rootScore\":" << rs.rootScore
+            << ",\"checksumHex\":\"" << format_hex64(rs.checksum) << "\"}\n";
+    }
+    out << "{\"type\":\"summary\",\"ok\":true,\"actualMode\":\"" << json_escape(r.actualMode)
+        << "\",\"fallbackToCpu\":" << (r.fallbackToCpu ? "true" : "false")
+        << ",\"level\":\"" << json_escape(r.level)
+        << "\",\"games\":" << r.games
+        << ",\"totalEvals\":" << r.totalEvals
+        << ",\"blunders\":" << r.blunders
+        << ",\"mistakes\":" << r.mistakes
+        << ",\"inaccuracies\":" << r.inaccuracies
+        << ",\"totalCpl\":" << r.totalCpl
+        << ",\"avgCpl\":" << r.avgCpl
+        << ",\"elapsedMs\":" << r.elapsedMs
+        << ",\"mevalsPerSec\":" << r.mevalsPerSec
+        << ",\"checksumHex\":\"" << format_hex64(r.checksum) << "\"}\n";
+    return true;
+}
+
+bool write_csv_output(const std::string&              path,
+                      const std::vector<GameRecord>&  games,
+                      const std::vector<RecordStats>& records,
+                      std::string&                    errOut) {
+    std::ofstream out(path);
+    if (!out)
+    {
+        errOut = "Failed to write CSV output to: " + path;
+        return false;
+    }
+
+    out << std::fixed << std::setprecision(4);
+    out << "id,plies,evaluated_plies,total_evals,blunders,mistakes,inaccuracies,total_cpl,avg_cpl,root_score,checksum_hex\n";
+    for (std::size_t i = 0; i < games.size(); ++i)
+    {
+        const RecordStats& rs     = records[i];
+        const double       avgCpl = rs.evaluatedPlies > 0
+                                    ? static_cast<double>(rs.totalCpl) / rs.evaluatedPlies
+                                    : 0.0;
+        out << csv_escape(games[i].id) << ',' << rs.plies << ',' << rs.evaluatedPlies << ','
+            << rs.totalEvals << ',' << rs.blunders << ',' << rs.mistakes << ',' << rs.inaccuracies
+            << ',' << rs.totalCpl << ',' << avgCpl << ',' << rs.rootScore << ','
+            << format_hex64(rs.checksum) << '\n';
+    }
     return true;
 }
 
@@ -889,8 +1455,12 @@ BatchAnalyzeResult run_batch_analyze(const BatchAnalyzeOptions& options,
     (void)gpuEvaluator;
 #endif
 
-    const bool isPly1 = (res.level == "ply1");
-    const bool fresh  = (res.actualMode == "cpu-fresh");
+    const bool         isPly1    = (res.level == "ply1");
+    const bool         fresh     = (res.actualMode == "cpu-fresh");
+    const OutputFormat outFmt    = detect_output_format(options.outJsonPath);
+    const bool         wantRecs  = (outFmt == OutputFormat::Jsonl || outFmt == OutputFormat::Csv);
+    std::vector<RecordStats> perRecord(wantRecs ? games.size() : 0);
+    std::vector<RecordStats>* perRecordPtr = wantRecs ? &perRecord : nullptr;
 
     uint64_t gpuEvalsBefore   = 0;
     uint64_t gpuBatchesBefore = 0;
@@ -915,13 +1485,14 @@ BatchAnalyzeResult run_batch_analyze(const BatchAnalyzeOptions& options,
 #ifdef USE_CUDA
             workers.emplace_back(gpu_worker_loop, std::cref(games), std::ref(nextGame),
                                  std::cref(net), std::ref(*gpuEvaluator), isPly1, res.batchSize,
-                                 std::ref(threadStats[t]));
+                                 std::ref(threadStats[t]), perRecordPtr);
 #endif
         }
         else
         {
             workers.emplace_back(cpu_worker_loop, std::cref(games), std::ref(nextGame),
-                                 std::cref(net), isPly1, fresh, std::ref(threadStats[t]));
+                                 std::cref(net), isPly1, fresh, std::ref(threadStats[t]),
+                                 perRecordPtr);
         }
     }
 
@@ -965,14 +1536,19 @@ BatchAnalyzeResult run_batch_analyze(const BatchAnalyzeOptions& options,
 #endif
 
     res.ok = true;
-    if (!options.outJsonPath.empty())
+    std::string writeErr;
+    bool        wrote = true;
+    if (outFmt == OutputFormat::Json)
+        wrote = write_json_summary(options.outJsonPath, res, writeErr);
+    else if (outFmt == OutputFormat::Jsonl)
+        wrote = write_jsonl_output(options.outJsonPath, games, perRecord, res, writeErr);
+    else if (outFmt == OutputFormat::Csv)
+        wrote = write_csv_output(options.outJsonPath, games, perRecord, writeErr);
+
+    if (!wrote)
     {
-        std::string jsonErr;
-        if (!write_json_summary(options.outJsonPath, res, jsonErr))
-        {
-            res.ok    = false;
-            res.error = jsonErr;
-        }
+        res.ok    = false;
+        res.error = writeErr;
     }
     return res;
 }

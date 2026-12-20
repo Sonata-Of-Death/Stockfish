@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import csv
+import json
 import os
 import re
 import subprocess
@@ -311,6 +313,42 @@ def test_batch_analyze_parity(exe: Path) -> str:
         sample_path.unlink(missing_ok=True)
 
 
+def test_batch_analyze_pgn_epd_outputs(exe: Path) -> str:
+    pgn_text = (
+        '[Event "Sample 1"]\n[GameId "pgn_a"]\n[Variant "Standard"]\n\n'
+        '1. e4 { [%clk 0:10:00] } 1... e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O?! '
+        '(5. d3 d6 6. c3) 5... Be7 6. Re1 b5 7. Bb3 O-O 8. c3 d5 1-0\n\n'
+        '[Event "Skipped Variant"]\n[Variant "Crazyhouse"]\n\n1. e4 e5 1-0\n'
+    )
+    epd_text = (
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - id \"epd_start\";\n"
+        f"{' '.join(KIWIPETE_FEN.split()[:4])} id \"epd_kiwi\";\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        pgn_path, epd_path = tdir / "sample.pgn", tdir / "sample.epd"
+        pgn_path.write_text(pgn_text, encoding="utf-8")
+        epd_path.write_text(epd_text, encoding="utf-8")
+        checks: list[str] = []
+        for label, src in (("pgn", pgn_path), ("epd", epd_path)):
+            jsonl_gpu, csv_gpu = tdir / f"{label}_gpu.jsonl", tdir / f"{label}_gpu.csv"
+            out_g = run_uci_batch(exe, [f"batch_analyze gpu {src} ply1 4 256 {jsonl_gpu}"])
+            out_c = run_uci_batch(exe, [f"batch_analyze cpu {src} ply1 4 256 {csv_gpu}"])
+            pg, pc = parse_batch_analyze(out_g), parse_batch_analyze(out_c)
+            if pg["checksum"] != pc["checksum"] or pg["total_evals"] != pc["total_evals"]:
+                raise AssertionError(f"{label} GPU/CPU mismatch: gpu={pg} cpu={pc}")
+            jlines = [json.loads(ln) for ln in jsonl_gpu.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(jlines) < 2 or jlines[-1].get("type") != "summary":
+                raise AssertionError(f"Invalid JSONL output for {label}: {jlines}")
+            with csv_gpu.open("r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+            expected_recs = 1 if label == "pgn" else 2
+            if len(rows) != expected_recs or len(jlines) - 1 != expected_recs:
+                raise AssertionError(f"Unexpected record count for {label}: jsonl={len(jlines)-1} csv={len(rows)}")
+            checks.append(f"{label}={pg['checksum']} ({expected_recs} rec)")
+        return ", ".join(checks) + " (JSONL/CSV valid & GPU==CPU)"
+
+
 def test_search_standard_and_960(exe: Path) -> str:
     cases = [("startpos", "false", "position startpos"), ("chess960", "true", f"position fen {CHESS960_FEN}")]
     moves: list[str] = []
@@ -410,6 +448,7 @@ def main() -> int:
         ("Edge-case FEN strict parity (13 FENs)", test_edge_case_parity),
         ("Perft verification (startpos & kiwipete)", test_perft_verification),
         ("Batch analyze GPU vs CPU checksum parity", test_batch_analyze_parity),
+        ("Batch analyze PGN/EPD & JSONL/CSV outputs", test_batch_analyze_pgn_epd_outputs),
         ("Standard & Chess960 depth-12 search", test_search_standard_and_960),
         ("16-thread hybrid & persistent stress", test_multithread_stress),
         ("No-GPU fallback gpuinfo/uci/gpubench", test_fallback_gpuinfo),
