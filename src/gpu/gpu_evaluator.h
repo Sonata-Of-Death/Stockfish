@@ -98,6 +98,8 @@ class GpuEvaluator {
 
     std::string format_gpu_info() const;
     std::string run_gpu_benchmark(const Eval::NNUE::Network& net);
+    bool        auto_tune_batch_size(const Eval::NNUE::Network& net,
+                                     std::string*               reportOut = nullptr);
 
     bool    is_available() const;
     bool    is_enabled() const;
@@ -106,12 +108,14 @@ class GpuEvaluator {
     GpuMode mode() const;
     int     device_id() const;
     int     batch_size() const;
+    bool    is_batch_size_auto() const;
     int     device_count() const;
 
     void set_enabled(bool enabled);
     void set_mode(GpuMode mode);
     bool set_device(int deviceId, std::string& errorOut);
     void set_batch_size(int batchSize);
+    void set_batch_size_auto(bool isAuto);
 
     void     record_cache_hit();
     void     record_cache_miss();
@@ -137,6 +141,7 @@ class GpuEvaluator {
     std::atomic<GpuMode> mode_{GpuMode::Hybrid};
     std::atomic<bool>    enabled_{true};
     std::atomic<int>     batchSize_{256};
+    std::atomic<bool>    batchSizeAuto_{true};
 
     std::thread             driverThread_;
     std::condition_variable driverCv_;

@@ -168,9 +168,15 @@ bool GpuEvaluator::upload_network(const Eval::NNUE::Network& net, std::string& e
         return false;
     }
 
-    std::lock_guard<std::mutex> driverLock(driverMutex_);
-    sharedCache_.clear();
-    return backend_.upload_network(*raw, errorOut);
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> driverLock(driverMutex_);
+        sharedCache_.clear();
+        ok = backend_.upload_network(*raw, errorOut);
+    }
+    if (ok && batchSizeAuto_.load(std::memory_order_acquire))
+        (void)auto_tune_batch_size(net, nullptr);
+    return ok;
 }
 
 void GpuEvaluator::begin_search() {
@@ -533,6 +539,7 @@ std::string GpuEvaluator::format_gpu_info() const {
        << ", enabled: " << (enabled_.load(std::memory_order_relaxed) ? "true" : "false")
        << ", mode: " << mode_to_string(mode_.load(std::memory_order_relaxed))
        << ", batchSize: " << batchSize_.load(std::memory_order_relaxed)
+       << (batchSizeAuto_.load(std::memory_order_relaxed) ? " (auto)" : " (manual)")
        << ", persistentActive: " << (persistentActive_.load(std::memory_order_relaxed) ? "yes" : "no")
        << "\n";
     ss << "Network VRAM bytes: " << backend_.vram_network_bytes() << " ("
@@ -733,8 +740,79 @@ std::string GpuEvaluator::run_gpu_benchmark(const Eval::NNUE::Network& net) {
             ss << "Delta " << std::setw(4) << DeltaN << ": " << (DeltaN / usDelta) << " MEval/s ("
                << usDelta << " us)";
         }
+        std::string tuneReport;
+        if (auto_tune_batch_size(net, &tuneReport))
+            ss << "\n" << tuneReport;
     }
     return ss.str();
+}
+
+bool GpuEvaluator::auto_tune_batch_size(const Eval::NNUE::Network& net, std::string* reportOut) {
+    if (!backend_.is_ready())
+        return false;
+
+    const GpuDeviceInfo& info    = backend_.device_info();
+    const std::size_t    freeMem = info.freeGlobalMem > 0 ? info.freeGlobalMem : (256ULL * 1024 * 1024);
+    const std::size_t    maxMem  = freeMem / 4;
+
+    Position pos;
+    pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 10", false);
+    GpuCompactPosition sample{};
+    pack_compact_position(pos, net, sample);
+
+    int                                bestBatch = 256;
+    double                             bestRate  = 0.0;
+    std::vector<GpuCompactPosition>    batch;
+    std::vector<int32_t>               outBuf;
+    std::string                        err;
+
+    for (int cand : {64, 256, 512, 1024, 2048, 4096, 8192})
+    {
+        const std::size_t estBytes =
+          std::size_t(cand) * (sizeof(GpuCompactPosition) + sizeof(int32_t) * 2) * 2 * CUDA_STREAM_POOL_SIZE;
+        if (estBytes > maxMem)
+            continue;
+
+        batch.assign(static_cast<std::size_t>(cand), sample);
+        outBuf.resize(static_cast<std::size_t>(cand));
+        if (!backend_.eval_batch_compact(batch.data(), cand, nullptr, outBuf.data(), err))
+            continue;
+
+        constexpr int Iters = 4;
+        const auto    t0    = std::chrono::steady_clock::now();
+        bool          ok    = true;
+        for (int it = 0; it < Iters; ++it)
+        {
+            if (!backend_.eval_batch_compact(batch.data(), cand, nullptr, outBuf.data(), err))
+            {
+                ok = false;
+                break;
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!ok)
+            continue;
+
+        const double us   = std::max(1.0, std::chrono::duration<double, std::micro>(t1 - t0).count() / Iters);
+        const double rate = static_cast<double>(cand) / us;
+        if (rate > bestRate)
+        {
+            bestRate  = rate;
+            bestBatch = cand;
+        }
+    }
+
+    batchSize_.store(bestBatch, std::memory_order_release);
+    if (reportOut != nullptr)
+    {
+        std::ostringstream rs;
+        rs << std::fixed << std::setprecision(2);
+        rs << "Auto-tuned GPUBatchSize: " << bestBatch << " (" << bestRate
+           << " MEval/s, SMs=" << info.smCount << ", freeVRAM="
+           << (freeMem / (1024 * 1024)) << " MiB)";
+        *reportOut = rs.str();
+    }
+    return bestRate > 0.0;
 }
 
 bool GpuEvaluator::is_available() const { return backend_.is_ready(); }
@@ -752,6 +830,9 @@ bool GpuEvaluator::is_persistent_active() const {
 GpuMode GpuEvaluator::mode() const { return mode_.load(std::memory_order_relaxed); }
 int     GpuEvaluator::device_id() const { return deviceId_; }
 int     GpuEvaluator::batch_size() const { return batchSize_.load(std::memory_order_relaxed); }
+bool    GpuEvaluator::is_batch_size_auto() const {
+    return batchSizeAuto_.load(std::memory_order_relaxed);
+}
 int     GpuEvaluator::device_count() const { return static_cast<int>(query_cuda_devices().size()); }
 
 void GpuEvaluator::set_enabled(bool enabled) {
@@ -771,7 +852,11 @@ bool GpuEvaluator::set_device(int deviceId, std::string& errorOut) {
 }
 
 void GpuEvaluator::set_batch_size(int batchSize) {
-    batchSize_.store(std::clamp(batchSize, 1, 16384), std::memory_order_release);
+    batchSize_.store(std::clamp(batchSize, 16, 16384), std::memory_order_release);
+}
+
+void GpuEvaluator::set_batch_size_auto(bool isAuto) {
+    batchSizeAuto_.store(isAuto, std::memory_order_release);
 }
 
 void GpuEvaluator::record_cache_hit() { cacheHits_.fetch_add(1, std::memory_order_relaxed); }

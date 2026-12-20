@@ -210,12 +210,34 @@ def parse_batch_analyze(output: str) -> dict[str, str]:
 
 def test_uci_options(exe: Path) -> str:
     out = run_uci_batch(exe, ["uci"])
-    for expected in ["UseGPU", "GPUDevice", EXPECTED_GPUMODE, "GPUBatchSize", "uciok"]:
+    for expected in [
+        "UseGPU",
+        "GPUDevice",
+        EXPECTED_GPUMODE,
+        "option name GPUBatchSize type string default auto",
+        "uciok",
+    ]:
         if expected not in out:
             raise AssertionError(f"Missing '{expected}' in uci output")
     if "gpusearch" in out.lower():
         raise AssertionError("Obsolete gpusearch option still present in uci output")
-    return "UseGPU, GPUDevice, GPUMode (hybrid/persistent/batch/cpu), GPUBatchSize, uciok"
+    return "UseGPU, GPUDevice, GPUMode (hybrid/persistent/batch/cpu), GPUBatchSize=auto, uciok"
+
+
+def test_gpubatchsize_autotune(exe: Path) -> str:
+    cmds = [
+        "gpuinfo",
+        "setoption name GPUBatchSize value 512", "gpuinfo",
+        "setoption name GPUBatchSize value invalid", "gpuinfo",
+        "setoption name GPUBatchSize value auto", "gpuinfo",
+    ]
+    out = run_uci_batch(exe, cmds, timeout=60.0)
+    matches = re.findall(r"batchSize:\s*(\d+)\s*\((auto|manual)\)", out)
+    if len(matches) != 4:
+        raise AssertionError(f"Expected 4 batchSize entries, got {matches}\n{out}")
+    if matches[0][1] != "auto" or matches[1] != ("512", "manual") or matches[2] != ("512", "manual") or matches[3][1] != "auto":
+        raise AssertionError(f"Unexpected GPUBatchSize transitions: {matches}")
+    return f"auto({matches[0][0]})->512(manual)->invalid rejected->auto({matches[3][0]})"
 
 
 def test_compiler_metadata(exe: Path) -> str:
@@ -444,6 +466,7 @@ def main() -> int:
         ("GPU device & VRAM info", test_gpuinfo),
         ("GPU benchmark & Compact bit-exact accuracy", test_gpubench),
         ("GPUMode switching & rejection", test_gpumode_switching),
+        ("GPUBatchSize auto-tune & validation", test_gpubatchsize_autotune),
         ("Eval parity across all modes", test_eval_parity),
         ("Edge-case FEN strict parity (13 FENs)", test_edge_case_parity),
         ("Perft verification (startpos & kiwipete)", test_perft_verification),

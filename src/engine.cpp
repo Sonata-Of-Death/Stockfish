@@ -245,9 +245,27 @@ void Engine::register_gpu_options() {
                     return std::nullopt;
                 }));
 
-    options.add("GPUBatchSize", Option(256, 16, 4096, [this](const Option& o) {
-                    gpuEvaluator->set_batch_size(int(o));
-                    return std::nullopt;
+    options.add("GPUBatchSize", Option("auto", [this](const Option& o) {
+                    const std::string val = std::string(o);
+                    std::string       low = val;
+                    for (char& c : low)
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (low == "auto")
+                    {
+                        gpuEvaluator->set_batch_size_auto(true);
+                        std::string report;
+                        if (gpuEvaluator->is_available()
+                            && gpuEvaluator->auto_tune_batch_size(*network, &report))
+                            return std::optional<std::string>{report};
+                        return std::optional<std::string>{std::nullopt};
+                    }
+                    int parsed = 0;
+                    if (!parse_int_arg(val, parsed) || parsed < 16 || parsed > 16384)
+                        return std::optional<std::string>{
+                          "Invalid GPUBatchSize '" + val + "'; expected 'auto' or 16..16384"};
+                    gpuEvaluator->set_batch_size_auto(false);
+                    gpuEvaluator->set_batch_size(parsed);
+                    return std::optional<std::string>{std::nullopt};
                 }));
 }
 #endif
@@ -478,8 +496,22 @@ std::string Engine::run_batch_analyze(const std::string& argsLine) const {
         opts.level = args[2];
     if (args.size() >= 4 && !parse_int_arg(args[3], opts.threads))
         return "[ERROR] Invalid threads count: " + args[3];
-    if (args.size() >= 5 && !parse_int_arg(args[4], opts.batchSize))
-        return "[ERROR] Invalid batch size: " + args[4];
+    if (args.size() >= 5)
+    {
+        std::string bsLow = args[4];
+        for (char& c : bsLow)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (bsLow == "auto" || bsLow == "0")
+        {
+#ifdef USE_CUDA
+            opts.batchSize = gpuEvaluator->is_available() ? gpuEvaluator->batch_size() : 8192;
+#else
+            opts.batchSize = 8192;
+#endif
+        }
+        else if (!parse_int_arg(args[4], opts.batchSize))
+            return "[ERROR] Invalid batch size: " + args[4];
+    }
     if (args.size() >= 6)
         opts.outJsonPath = args[5];
 
