@@ -24,6 +24,20 @@ EXPECTED_FALLBACK_GPUMODE = (
 )
 EXPECTED_BENCH_NODES = 1539078
 NO_GPU_ENV = {"CUDA_VISIBLE_DEVICES": "-1"}
+EDGE_CASE_FENS: list[tuple[str, bool, str]] = [
+    ("promo_white", False, "1k6/3P4/8/8/8/8/4p3/4K3 w - - 0 1"),
+    ("promo_under", False, "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N w - - 0 1"),
+    ("ep_white_d6", False, "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3"),
+    ("ep_black_e3", False, "rnbqkbnr/pppp1ppp/8/8/4pP2/8/PPPP2PP/RNBQKBNR b KQkq f3 0 2"),
+    ("castle_partial", False, "r1bbk1nr/pp3p1p/2n5/1N4p1/2Np1B2/8/PPP2PPP/2KR1B1R w kq - 0 13"),
+    ("castle_none_kq", False, "8/6pk/1p6/8/PP3p1p/5P2/4KP1q/3Q4 w - - 0 1"),
+    ("king_mirror_a_d", False, "2kr3r/ppp2ppp/2n1b3/3q4/3P4/2N2N2/PPP2PPP/R2Q1RK1 b - - 12 12"),
+    ("endgame_kqr", False, "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 11"),
+    ("endgame_kbn", False, "4k3/8/8/3b4/4N3/8/8/2K5 w - - 45 60"),
+    ("endgame_r50_90", False, "8/8/3k4/3b4/8/3N4/3K4/8 w - - 90 100"),
+    ("threats_dense", False, "k7/2n1n3/1nbNbn2/2NbRBn1/1nbRQR2/2NBRBN1/3N1N2/7K w - - 0 1"),
+    ("chess960_mid", True, "bb1n1rkr/ppp1Q1pp/3n1p2/3p4/3P4/6Pq/PPP1PP1P/BB1NNRKR w HFhf - 0 5"),
+]
 SAMPLE_GAMES = [
     "sample_1\te2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8",
     "sample_2\td2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8 g1f3 h7h6 g5h4 b7b6 c4d5 f6d5",
@@ -128,6 +142,47 @@ def parse_bench_nodes(output: str) -> int:
     if not m:
         raise AssertionError(f"Could not parse bench nodes from:\n{output}")
     return int(m.group(1))
+
+
+def parse_perft_nodes(output: str) -> int:
+    m = re.search(r"Nodes searched:\s*(\d+)", output)
+    if not m:
+        raise AssertionError(f"Could not parse perft nodes from:\n{output}")
+    return int(m.group(1))
+
+
+def test_perft_verification(exe: Path) -> str:
+    cases = [
+        ("startpos", "position startpos", "go perft 4", 197281),
+        ("kiwipete", f"position fen {KIWIPETE_FEN}", "go perft 3", 97862),
+    ]
+    details: list[str] = []
+    for label, pos_cmd, perft_cmd, expected in cases:
+        for mode in ("cpu", "hybrid"):
+            out = run_uci_batch(exe, [f"setoption name GPUMode value {mode}", pos_cmd, perft_cmd])
+            nodes = parse_perft_nodes(out)
+            if nodes != expected:
+                raise AssertionError(f"Perft mismatch on {label}/{mode}: got {nodes}, expected {expected}")
+        details.append(f"{label}={expected}")
+    return ", ".join(details) + " identical under cpu/hybrid"
+
+
+def test_edge_case_parity(exe: Path) -> str:
+    cases = [*EDGE_CASE_FENS, ("chess960_start", True, CHESS960_FEN)]
+    for label, is960, fen in cases:
+        is960_str = "true" if is960 else "false"
+        pos_cmd = f"position fen {fen}"
+        results: dict[str, tuple[str, str]] = {}
+        for mode in ("cpu", "hybrid", "persistent", "batch"):
+            cmds = [f"setoption name UCI_Chess960 value {is960_str}", f"setoption name GPUMode value {mode}", "isready", pos_cmd, "eval"]
+            results[mode] = parse_eval_scores(run_uci_batch(exe, cmds))
+        fb_cmds = [f"setoption name UCI_Chess960 value {is960_str}", "isready", pos_cmd, "eval"]
+        results["fallback"] = parse_eval_scores(run_uci_batch(exe, fb_cmds, env=NO_GPU_ENV))
+        if len(set(results.values())) != 1:
+            ref_raw = int(results["cpu"][0])
+            max_diff = max(abs(int(v[0]) - ref_raw) for v in results.values())
+            raise AssertionError(f"Edge-case parity mismatch on {label} (max_diff={max_diff}): {results}")
+    return f"{len(cases)}/{len(cases)} edge-case FENs (0 unit diff across cpu/hybrid/persistent/batch/fallback)"
 
 
 def parse_batch_analyze(output: str) -> dict[str, str]:
@@ -352,6 +407,8 @@ def main() -> int:
         ("GPU benchmark & Compact bit-exact accuracy", test_gpubench),
         ("GPUMode switching & rejection", test_gpumode_switching),
         ("Eval parity across all modes", test_eval_parity),
+        ("Edge-case FEN strict parity (13 FENs)", test_edge_case_parity),
+        ("Perft verification (startpos & kiwipete)", test_perft_verification),
         ("Batch analyze GPU vs CPU checksum parity", test_batch_analyze_parity),
         ("Standard & Chess960 depth-12 search", test_search_standard_and_960),
         ("16-thread hybrid & persistent stress", test_multithread_stress),
