@@ -1,0 +1,111 @@
+name: CUDA & CPU CI Matrix
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: cuda-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NNUE_NET: nn-6abd563d6cfa.nnue
+  NNUE_URL: https://data.stockfishchess.org/nn/nn-6abd563d6cfa.nnue
+
+jobs:
+  cpu-windows-msvc:
+    name: CPU-only (Windows MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure and build CPU-only
+        shell: cmd
+        run: >-
+          cmake -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTOCKFISH_USE_CUDA=OFF
+          && cmake --build build-cpu --parallel
+
+      - name: Download default NNUE network
+        shell: bash
+        run: curl -sSL -o "build-cpu/${NNUE_NET}" "${NNUE_URL}"
+
+      - name: Run bench smoke test
+        shell: bash
+        run: ./build-cpu/stockfish.exe bench 16 1 10
+
+  cpu-linux:
+    name: CPU-only (Linux ${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { compiler: gcc, cc: gcc, cxx: g++, pkg: "gcc g++" }
+          - { compiler: clang, cc: clang, cxx: clang++, pkg: "clang" }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake ${{ matrix.pkg }}
+
+      - name: Configure and build CPU-only
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTOCKFISH_USE_CUDA=OFF
+          cmake --build build-cpu --parallel
+
+      - name: Download default NNUE network
+        run: curl -sSL -o "build-cpu/${NNUE_NET}" "${NNUE_URL}"
+
+      - name: Run bench smoke test
+        run: ./build-cpu/stockfish bench 16 1 10
+
+  cuda-linux-compile:
+    name: CUDA compile-check (Linux CUDA 12.6)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake
+
+      - name: Install CUDA Toolkit 12.6
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: "12.6.0"
+
+      - name: Build CUDA via CMake (sm_86)
+        run: |
+          cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTOCKFISH_USE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+          cmake --build build-cuda --parallel
+
+      - name: Download default NNUE network
+        run: |
+          curl -sSL -o "build-cuda/${NNUE_NET}" "${NNUE_URL}"
+          cp "build-cuda/${NNUE_NET}" "src/${NNUE_NET}"
+
+      - name: Verify CPU fallback on headless CI runner
+        run: |
+          ./build-cuda/stockfish gpuinfo | grep -q "CPU fallback active"
+          ./build-cuda/stockfish bench 16 1 10
+
+      - name: Build CUDA via Makefile (sm_86)
+        run: |
+          make -C src -j"$(nproc)" build ARCH=x86-64-avx2 cuda=yes CUDA_ARCH=86
+          ./src/stockfish gpuinfo | grep -q "CPU fallback active"
