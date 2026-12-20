@@ -22,12 +22,14 @@
 #include <cassert>
 #include <cctype>
 #include <charconv>
+#include <cstddef>
 #include <filesystem>
 #include <iosfwd>
 #include <memory>
 #include <ostream>
 #include <sstream>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -47,6 +49,10 @@
 #include "ucioption.h"
 
 namespace Stockfish {
+
+namespace GPU {
+class GpuEvaluator;
+}
 
 namespace NN = Eval::NNUE;
 

@@ -22,24 +22,29 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <fstream>
+#include <functional>
 #include <iomanip>
+#include <iostream>
 #include <memory>
+#include <ratio>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../evaluate.h"
 #include "../movegen.h"
-#include "../nnue/network.h"
+#include "../nnue/network.h"  // IWYU pragma: keep
 #include "../nnue/nnue_accumulator.h"
 #include "../position.h"
 #include "../types.h"
-#include "cuda_common.h"
 
 #ifdef USE_CUDA
+    #include "cuda_common.h"
     #include "gpu_evaluator.h"
 #endif
 
@@ -1462,9 +1467,9 @@ BatchAnalyzeResult run_batch_analyze(const BatchAnalyzeOptions& options,
     std::vector<RecordStats> perRecord(wantRecs ? games.size() : 0);
     std::vector<RecordStats>* perRecordPtr = wantRecs ? &perRecord : nullptr;
 
+#ifdef USE_CUDA
     uint64_t gpuEvalsBefore   = 0;
     uint64_t gpuBatchesBefore = 0;
-#ifdef USE_CUDA
     if (useGpu && gpuEvaluator != nullptr)
     {
         gpuEvalsBefore   = gpuEvaluator->gpu_evals();
