@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(Stockfish LANGUAGES CXX)
 
 option(STOCKFISH_USE_CUDA "Enable NVIDIA CUDA GPU support" ON)
+option(STOCKFISH_EMBED_NNUE "Embed default NNUE network into Windows MSVC executable" ON)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -95,6 +96,32 @@ if(MSVC)
     )
     target_link_options(stockfish PRIVATE /STACK:8388608)
     target_link_libraries(stockfish PRIVATE shell32)
+
+    if(STOCKFISH_EMBED_NNUE)
+        set(STOCKFISH_NNUE_FILE "nn-6abd563d6cfa.nnue")
+        set(STOCKFISH_NNUE_CANDIDATE "")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/${STOCKFISH_NNUE_FILE}")
+            set(STOCKFISH_NNUE_CANDIDATE "${CMAKE_CURRENT_SOURCE_DIR}/src/${STOCKFISH_NNUE_FILE}")
+        elseif(EXISTS "${CMAKE_BINARY_DIR}/${STOCKFISH_NNUE_FILE}")
+            set(STOCKFISH_NNUE_CANDIDATE "${CMAKE_BINARY_DIR}/${STOCKFISH_NNUE_FILE}")
+        endif()
+
+        if(STOCKFISH_NNUE_CANDIDATE)
+            file(TO_CMAKE_PATH "${STOCKFISH_NNUE_CANDIDATE}" STOCKFISH_EMBED_NNUE_PATH)
+            configure_file(
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/nnue/nnue_embed_win.rc.in"
+                "${CMAKE_BINARY_DIR}/nnue_embed_win.rc"
+                @ONLY
+            )
+            target_sources(stockfish PRIVATE "${CMAKE_BINARY_DIR}/nnue_embed_win.rc")
+            target_compile_definitions(stockfish PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:STOCKFISH_MSVC_EMBED_NNUE>
+            )
+            message(STATUS "Embedding default NNUE network into MSVC binary: ${STOCKFISH_EMBED_NNUE_PATH}")
+        else()
+            message(STATUS "STOCKFISH_EMBED_NNUE is ON, but ${STOCKFISH_NNUE_FILE} was not found in src/ or build dir; building without embedded network.")
+        endif()
+    endif()
 else()
     target_compile_definitions(stockfish PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:IS_64BIT>

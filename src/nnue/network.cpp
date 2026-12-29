@@ -59,6 +59,34 @@ extern const unsigned int         gEmbeddedNNUESize;
 #elif defined(UNIVERSAL_BINARY)
 extern const unsigned char gEmbeddedNNUEData[];
 extern const unsigned int  gEmbeddedNNUESize;
+#elif defined(_MSC_VER) && defined(STOCKFISH_MSVC_EMBED_NNUE)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+namespace {
+constexpr int StockfishNnueResourceId = 101;
+bool get_win_embedded_nnue(const unsigned char*& data, unsigned int& size) {
+    data        = nullptr;
+    size        = 0;
+    HRSRC res   = FindResourceA(nullptr, MAKEINTRESOURCEA(StockfishNnueResourceId), RT_RCDATA);
+    if (res == nullptr)
+        return false;
+    DWORD sz    = SizeofResource(nullptr, res);
+    HGLOBAL mem = LoadResource(nullptr, res);
+    if (sz == 0 || mem == nullptr)
+        return false;
+    const void* ptr = LockResource(mem);
+    if (ptr == nullptr)
+        return false;
+    data = static_cast<const unsigned char*>(ptr);
+    size = static_cast<unsigned int>(sz);
+    return true;
+}
+}  // namespace
 #else
 const unsigned char gEmbeddedNNUEData[1] = {0x0};
 const unsigned int  gEmbeddedNNUESize    = 1;
@@ -87,13 +115,19 @@ bool read_parameters(std::istream& stream, T& reference) {
 }  // namespace Detail
 
 void Network::export_embedded([[maybe_unused]] const std::optional<fs::path>& filename) {
+    const unsigned char* embeddedData = nullptr;
+    unsigned int         embeddedSize = 0;
 #if defined(UNIVERSAL_BINARY) || (!defined(_MSC_VER) && !defined(NNUE_EMBEDDING_OFF))
-    if (gEmbeddedNNUESize)
+    embeddedData = gEmbeddedNNUEData;
+    embeddedSize = gEmbeddedNNUESize;
+#elif defined(_MSC_VER) && defined(STOCKFISH_MSVC_EMBED_NNUE)
+    (void)get_win_embedded_nnue(embeddedData, embeddedSize);
+#endif
+    if (embeddedData != nullptr && embeddedSize > 0)
     {
         const auto    actualFilename = filename.value_or(EvalFile::defaultName);
         std::ofstream stream(actualFilename, std::ios::binary);
-        stream.write(reinterpret_cast<const char*>(gEmbeddedNNUEData),
-                     std::streamsize(gEmbeddedNNUESize));
+        stream.write(reinterpret_cast<const char*>(embeddedData), std::streamsize(embeddedSize));
         stream.close();
 
         sync_cout << (stream ? "Network saved successfully to " + actualFilename.string()
@@ -101,7 +135,6 @@ void Network::export_embedded([[maybe_unused]] const std::optional<fs::path>& fi
                   << sync_endl;
         return;
     }
-#endif
 
     sync_cout << "No embedded network to export" << sync_endl;
 }
@@ -287,13 +320,22 @@ void Network::load_internal(EvalFile& evalFile) {
         }
     };
 
-#ifdef UNIVERSAL_BINARY_MACOS_X86_SLICE
+    const unsigned char* embeddedData = nullptr;
+    unsigned int         embeddedSize = 0;
+#if defined(_MSC_VER) && defined(STOCKFISH_MSVC_EMBED_NNUE)
+    if (!get_win_embedded_nnue(embeddedData, embeddedSize))
+        return;
+#else
+    #ifdef UNIVERSAL_BINARY_MACOS_X86_SLICE
     if (gEmbeddedNNUEData == nullptr)  // failed embedded load
         return;
+    #endif
+    embeddedData = gEmbeddedNNUEData;
+    embeddedSize = gEmbeddedNNUESize;
 #endif
 
-    MemoryBuffer buffer(const_cast<char*>(reinterpret_cast<const char*>(gEmbeddedNNUEData)),
-                        usize(gEmbeddedNNUESize));
+    MemoryBuffer buffer(const_cast<char*>(reinterpret_cast<const char*>(embeddedData)),
+                        usize(embeddedSize));
 
     std::istream stream(&buffer);
     auto         description = load(stream);
