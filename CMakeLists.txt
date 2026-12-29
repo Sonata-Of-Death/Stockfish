@@ -87,6 +87,9 @@ if(WIN32)
 endif()
 
 if(MSVC)
+    set_target_properties(stockfish PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
     target_compile_options(stockfish PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:/O2 /arch:AVX2 /DNDEBUG /utf-8 /EHsc /permissive->
     )
@@ -104,15 +107,16 @@ else()
 endif()
 
 if(STOCKFISH_USE_CUDA)
+    set_target_properties(stockfish PROPERTIES CUDA_RUNTIME_LIBRARY Static)
     target_compile_definitions(stockfish PRIVATE USE_CUDA)
     if(MSVC)
         target_compile_options(stockfish PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xcompiler=/EHsc>
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xcompiler=/EHsc $<$<CONFIG:Debug>:-Xcompiler=/MTd>$<$<NOT:$<CONFIG:Debug>>:-Xcompiler=/MT>>
         )
     else()
         target_compile_options(stockfish PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:-O3>
         )
     endif()
-    target_link_libraries(stockfish PRIVATE CUDA::cudart)
+    target_link_libraries(stockfish PRIVATE CUDA::cudart_static)
 endif()
