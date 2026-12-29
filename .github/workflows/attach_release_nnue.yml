@@ -1,0 +1,42 @@
+name: Attach Release NNUE Network
+
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "Comma-separated release tags to attach nn-6abd563d6cfa.nnue to"
+        required: true
+        default: "v0.1,v0.2"
+
+permissions:
+  contents: write
+
+jobs:
+  attach-nnue:
+    name: Download and upload nn-6abd563d6cfa.nnue
+    runs-on: ubuntu-latest
+    env:
+      NNUE_NET: nn-6abd563d6cfa.nnue
+      NNUE_URL: https://data.stockfishchess.org/nn/nn-6abd563d6cfa.nnue
+      NNUE_SHA256: 6abd563d6cfaffd0d648c21bfd0417a90984907ea824c45cf21da6d211a708df
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download and verify NNUE network
+        run: |
+          curl -sSL -o "${NNUE_NET}" "${NNUE_URL}"
+          echo "${NNUE_SHA256}  ${NNUE_NET}" | sha256sum -c -
+          ls -l "${NNUE_NET}"
+
+      - name: Upload network asset to requested releases
+        env:
+          TAGS: ${{ inputs.tags }}
+        run: |
+          IFS=',' read -ra TAG_LIST <<< "${TAGS}"
+          for raw in "${TAG_LIST[@]}"; do
+            tag="$(echo "${raw}" | xargs)"
+            if [ -z "${tag}" ]; then
+              continue
+            fi
+            echo "[INFO] Uploading ${NNUE_NET} to release ${tag}"
+            gh release upload "${tag}" "${NNUE_NET}" --repo "${GITHUB_REPOSITORY}" --clobber
+          done
