@@ -1236,6 +1236,17 @@ bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
     if (!check_cuda(cudaSetDevice(deviceId), "cudaSetDevice", errorOut))
         return false;
 
+    cudaFuncAttributes funcAttr{};
+    const cudaError_t  imgErr = cudaFuncGetAttributes(&funcAttr, nnue_compact_eval_kernel);
+    (void)cudaGetLastError();
+    if (imgErr != cudaSuccess)
+    {
+        errorOut = "No compatible CUDA kernel image for sm_" + std::to_string(prop.major)
+                 + std::to_string(prop.minor) + " (" + cudaGetErrorString(imgErr)
+                 + "); falling back to CPU";
+        return false;
+    }
+
     impl_ = new Impl();
     impl_->info.deviceId       = deviceId;
     impl_->info.name           = prop.name;
