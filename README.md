@@ -231,7 +231,7 @@ the [UCI commands][wiki-uci-link] supported by Stockfish.
 | :--- | :--- | :--- | :--- |
 | `UseGPU` | check | `true` (if GPU ready) | Enable or disable CUDA GPU evaluation at runtime. |
 | `GPUDevice` | spin | `0` | Select CUDA device index (`0 .. deviceCount - 1`) and upload NNUE weights. |
-| `GPUMode` | combo | `hybrid` | Evaluation mode: `hybrid`, `persistent`, `batch`, or `cpu`. |
+| `GPUMode` | combo | `cpu` | Evaluation mode for search: `cpu`, `hybrid`, `persistent`, or `batch` (`batch_analyze gpu` and `gpubench` still use the GPU when `UseGPU=true`). |
 | `GPUBatchSize` | string | `auto` | Adaptive auto-tuned batch size (`auto` or integer `16 .. 16384`). |
 | `GPUHybridMinDepth` | spin | `4` | Minimum PV search depth (`1 .. 32`) for hybrid GPU sibling prefetch waves. |
 | `GPUHybridMinChildren` | spin | `12` | Minimum non-refresh sibling children (`2 .. 64`) before launching a GPU wave. |
@@ -291,13 +291,18 @@ python tests/benchmark_2218_games.py --pgn-dir "<path-to-pgn-folder>"
     static CUDA and MSVC runtimes (`KERNEL32.dll` and `SHELL32.dll` only) — no
     separate network download, CUDA Toolkit, or VC++ Redistributable required.
   * **Multi-Architecture CUDA Fatbinary**: Precompiles cubins and PTX for
-    `sm_75`, `sm_86`, `sm_89`, and `sm_120` in one executable (`134.04 MiB`,
-    SHA-256 `c3c2b4ff813e173ce0a87f193eba47ad4d5852ae995bf9691948103aeb36af41`).
-    Only `sm_120` is tested on hardware; `sm_75`, `sm_86`, and `sm_89` are
-    included but untested on hardware.
-  * **Startup Missing-Kernel-Image Fallback**: Checks `cudaFuncGetAttributes`
-    during `init()` before allocating VRAM so incompatible binaries fall back
-    cleanly to CPU at startup.
+    `sm_75`, `sm_86`, `sm_89`, and `sm_120` (RTX 20/30/40/50 and GTX 16) in one
+    executable (`134.04 MiB`, `140,549,632` bytes,
+    SHA-256 `dc5e9056f851569b0f386f0b5af5887c3ddf086e82f6802f8b004edf5f232ed8`).
+    Only `sm_120` (RTX 5050 Laptop) is tested on hardware; `sm_75`, `sm_86`,
+    and `sm_89` are included but untested on hardware.
+  * **Default `GPUMode` Changed to `cpu`**: Regular single-position search now
+    defaults to CPU mode because `hybrid` search is slower than CPU on
+    `bench 16 1 12`. `batch_analyze gpu` and `gpubench` still use the GPU by
+    default when `UseGPU=true`.
+  * **Startup Missing-Kernel-Image Check**: Checks `cudaFuncGetAttributes`
+    during `init()` before allocating VRAM so binaries without a matching kernel
+    image fall back cleanly to CPU at startup.
   * **Version String**: Reports `Stockfish CUDA v0.3` in UCI output.
 
 ## v0.2 Release Highlights
@@ -337,11 +342,11 @@ WMMA=yes, CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
 | RTX 5050 Laptop (v0.1 baseline) | `sm_120` (`__dp4a`) | `13.5` | `6.38` (`667.55 ms`) | `1.45x` | `132 MiB` | `0` err |
 | RTX 5050 Laptop (v0.2 ref.) | `sm_120` (`__dp4a` + WMMA) | `13.5` | `6.90` (`616.70 ms`) | `1.57x` (vs v0.1 CPU) | `135 MiB` | `0` err |
-| **RTX 5050 Laptop (v0.3 5-run median)** | **`sm_120` (`__dp4a` + WMMA)** | **`13.5`** | **`6.40` (`665.18 ms`)** | **`1.75x` (vs same-session CPU)** | **`134 MiB`** | **`0` err** |
+| **RTX 5050 Laptop (v0.3 5-run median)** | **`sm_120` (`__dp4a` + WMMA)** | **`13.5`** | **`6.80` (`626.03 ms`)** | **`1.76x` (vs same-session CPU)** | **`134 MiB`** | **`0` err** |
 | Turing / Ampere / Ada (v0.3 fatbinary) | `sm_75`, `sm_86`, `sm_89` (`__dp4a` + WMMA) | `13.5` | Included (untested) | — | `134 MiB` | Untested |
 | Hopper | `sm_90` (`__dp4a` + WMMA) | `12.x / 13.x` | Build from source (untested) | — | `134 MiB` | Untested |
 | Pascal / Volta (incl. GTX 10 `sm_61`) | `sm_61`, `sm_70` (`__dp4a` only) | `12.x` req. (dropped in 13.x) | Build from source (untested) | — | `132 MiB` | Untested |
-| Older (`< sm_61`) / No GPU | Automatic CPU Fallback | None req. | CPU (`1,132.79 ms` single fallback check) | `1.00x` | `0 MiB` | `0` err |
+| Older (`< sm_61`) / No GPU | Automatic CPU Fallback | None req. | CPU (`1,694.89 ms` single fallback check) | `1.00x` | `0 MiB` | `0` err |
 
 ### Bit-Exact Parity vs CPU
 
@@ -349,9 +354,9 @@ WMMA=yes, CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
     WMMA FENs): `mlp_max_err=0`, `wmma_max_err=0`, `full_max_err=0`,
     `delta_max_err=0`, `compact_max_err=0 (raw=0, scaled=0)`.
   * `bench 16 1 12` node-count parity: **`1,539,078` nodes** identically across
-    all 5 CUDA `hybrid` runs (median `309,860 nps`, `4,967 ms`), all 5 CUDA
-    `cpu` runs (median `476,052 nps`, `3,233 ms`), and `CUDA_VISIBLE_DEVICES=-1`
-    fallback (`571,722 nps`, `2,692 ms`).
+    all 5 CUDA `hybrid` runs (median `339,302 nps`, `4,536 ms`), all 5 CUDA
+    `cpu` runs (median `539,081 nps`, `2,855 ms`), and `CUDA_VISIBLE_DEVICES=-1`
+    fallback (`468,089 nps`, `3,288 ms`).
   * `eval` parity: `0` unit diff across `startpos`, `kiwipete`, and 13 edge-case
     FENs (promotions, underpromotions, en passant, partial/no castling, king
     mirroring, endgames, `rule50=90`, dense threats, and Chess960).
@@ -360,13 +365,13 @@ WMMA=yes, CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
 
 | Batch Size | Kernel(s) | Throughput (MEval/s) | Average Latency (us) |
 | :--- | :--- | :--- | :--- |
-| `64` | MLP / FULL / Compact | `0.69` / `0.36` / `0.71` | `92.36` / `175.47` / `90.22` |
-| `256` | MLP / FULL / Compact | `0.88` / `1.45` / `1.88` | `290.31` / `177.06` / `136.49` |
-| `1024` | MLP / FULL / Compact | `3.06` / `2.53` / `3.81` | `334.86` / `404.74` / `268.49` |
-| `4096` | MLP / FULL / Compact | `4.94` / `3.39` / `5.75` | `828.63` / `1208.43` / `712.46` |
-| `4096` | INT8 WMMA (`m16n16k16`) | `4.44` | `923.47` |
-| `8192` | Compact (auto-tuned default) | **`5.86`** | **`1397.60`** |
-| `256` | Parent-Delta | `1.14` | `225.19` |
+| `64` | MLP / FULL / Compact | `0.46` / `0.30` / `0.42` | `138.03` / `214.73` / `150.61` |
+| `256` | MLP / FULL / Compact | `1.93` / `1.57` / `1.67` | `132.56` / `162.66` / `153.31` |
+| `1024` | MLP / FULL / Compact | `3.58` / `2.04` / `3.32` | `286.01` / `501.04` / `308.32` |
+| `4096` | MLP / FULL / Compact | `4.84` / `3.50` / `5.18` | `847.05` / `1169.66` / `790.19` |
+| `4096` | INT8 WMMA (`m16n16k16`) | `5.05` | `810.38` |
+| `8192` | Compact (auto-tuned default) | **`6.25`** | **`1310.35`** |
+| `256` | Parent-Delta | `0.97` | `264.39` |
 
 ### All-2,191-Game Bulk Analysis (`batch_analyze` on 2,218 PGN Files, v0.3 Same-Session 5-Run Medians)
 
@@ -379,22 +384,25 @@ external `.nnue` file:
 
 | Level & Configuration | Median / Elapsed | Range (5 Runs) | Throughput | Speedup (GPU vs Config) | Checksum |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `ply0` — RTX 5050 GPU (`16T`, `auto`, v0.3 median) | **`28.14 ms`** | `27.37–31.93 ms` | `4.47 MEval/s` | `1.00x` | `0x86ac533cf15f6be9` |
-| `ply0` — 16T CPU Incremental (v0.3 median) | `71.44 ms` | `69.77–81.14 ms` | `1.76 MEval/s` | **`2.54x`** | `0x86ac533cf15f6be9` |
-| `ply0` — 1T CPU Incremental (v0.1 ref.) | `464.24 ms` | — | `0.27 MEval/s` | `16.50x` | `0x86ac533cf15f6be9` |
-| `ply0` — 16T CPU Fresh-Position (v0.1 ref.) | `13,255.51 ms` | — | `0.0095 MEval/s` | `471.06x` | `0x86ac533cf15f6be9` |
-| `ply1` — RTX 5050 GPU (`16T`, `auto`, v0.3 median) | **`665.18 ms`** | `628.68–672.08 ms` | `6.40 MEval/s` | `1.00x` | `0x00ec386360117f09` |
-| `ply1` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, single check) | `1,132.79 ms` | — | `3.76 MEval/s` | `1.70x` | `0x00ec386360117f09` |
-| `ply1` — 16T CPU Incremental (v0.3 median) | `1,162.95 ms` | `1,120.73–1,320.70 ms` | `3.66 MEval/s` | **`1.75x`** | `0x00ec386360117f09` |
-| `ply1` — Official SF19 (`100g` via 16 UCI pipes, `depth 1`, v0.2 ref.) | `1,627.94 ms` (`~35.67 s` extrap.) | — | — | `~53.6x` | (`nn-1a298aa575a0`) |
-| `ply1` — 16T CPU Fresh-Position (v0.1 ref.) | `402,746.39 ms` | — | `0.0106 MEval/s` | `605.47x` | `0x00ec386360117f09` |
+| `ply0` — RTX 5050 GPU (`16T`, `auto`, v0.3 median) | **`31.78 ms`** | `28.90–44.44 ms` | `3.96 MEval/s` | `1.00x` | `0x86ac533cf15f6be9` |
+| `ply0` — 16T CPU Incremental (v0.3 median) | `72.23 ms` | `63.43–74.33 ms` | `1.74 MEval/s` | **`2.27x`** | `0x86ac533cf15f6be9` |
+| `ply0` — 1T CPU Incremental (v0.1 ref.) | `464.24 ms` | — | `0.27 MEval/s` | `14.61x` | `0x86ac533cf15f6be9` |
+| `ply0` — 16T CPU Fresh-Position (v0.1 ref.) | `13,255.51 ms` | — | `0.0095 MEval/s` | `417.10x` | `0x86ac533cf15f6be9` |
+| `ply1` — RTX 5050 GPU (`16T`, `auto`, v0.3 median) | **`626.03 ms`** | `617.69–635.15 ms` | `6.80 MEval/s` | `1.00x` | `0x00ec386360117f09` |
+| `ply1` — 16T CPU Incremental (v0.3 median) | `1,104.79 ms` | `1,100.55–1,154.55 ms` | `3.85 MEval/s` | **`1.76x`** | `0x00ec386360117f09` |
+| `ply1` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, single check) | `1,694.89 ms` | — | `2.51 MEval/s` | `2.71x` | `0x00ec386360117f09` |
+| `ply1` — Official SF19 (`100g` via 16 UCI pipes, `depth 1`, v0.2 ref.) | `1,627.94 ms` (`~35.67 s` extrap.) | — | — | `~57.0x` | (`nn-1a298aa575a0`) |
+| `ply1` — 16T CPU Fresh-Position (v0.1 ref.) | `402,746.39 ms` | — | `0.0106 MEval/s` | `643.33x` | `0x00ec386360117f09` |
 
 Across all `2,191` games in `ply1`, GPU, CPU incremental, and
 `CUDA_VISIBLE_DEVICES=-1` fallback produced identical tactical counts (`57,239`
 blunders, `15,331` mistakes, `11,205` inaccuracies, `50,696,706` total CPL,
 `370.8665` ACPL). On `bench 16 1 12` (5 alternating paired runs, `1,539,078`
-nodes exact), `GPUMode=hybrid` median was `4,967 ms` (`309,860 nps`) vs
-`GPUMode=cpu` median `3,233 ms` (`476,052 nps`, `0.65x`).
+nodes exact), `GPUMode=hybrid` median was `4,536 ms` (`339,302 nps`) vs
+`GPUMode=cpu` median `2,855 ms` (`539,081 nps`, `0.63x`). In a 5-pair
+fresh-process alternating `ply1` check (fixed batch `8192`) against `v0.2`,
+`v0.3` matched `v0.2` (`626.11 ms` vs `629.22 ms` median; process wall median
+`1,421 ms` vs `1,471 ms`).
 
 ### Visual Benchmark Charts
 
