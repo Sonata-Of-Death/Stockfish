@@ -17,10 +17,6 @@ from typing import Callable
 KIWIPETE_FEN = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 10"
 CHESS960_FEN = "bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1"
 EXPECTED_GPUMODE = (
-    "option name GPUMode type combo default hybrid "
-    "var persistent var batch var cpu"
-)
-EXPECTED_FALLBACK_GPUMODE = (
     "option name GPUMode type combo default cpu "
     "var hybrid var persistent var batch"
 )
@@ -447,7 +443,7 @@ def test_fallback_gpuinfo(exe: Path) -> str:
     for token in [
         "Active GPU ready: no (CPU fallback active)",
         "mode: cpu",
-        EXPECTED_FALLBACK_GPUMODE,
+        EXPECTED_GPUMODE,
         "option name UseGPU type check default false",
         "GPU benchmark skipped",
     ]:

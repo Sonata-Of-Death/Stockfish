@@ -227,9 +227,7 @@ bool Engine::init_gpu_backend() {
 void Engine::register_gpu_options() {
     const bool        gpuAvailable = init_gpu_backend();
     const int         maxDevice    = std::max(0, gpuEvaluator->device_count() - 1);
-    const std::string defaultMode  = gpuAvailable ? "hybrid" : "cpu";
-    const char*       modeCombo    = gpuAvailable ? "hybrid var persistent var batch var cpu"
-                                                  : "cpu var hybrid var persistent var batch";
+    const char* modeCombo = "cpu var hybrid var persistent var batch";
 
     options.add("UseGPU", Option(gpuAvailable, [this](const Option& o) {
                     gpuEvaluator->set_enabled(int(o) != 0);
@@ -246,7 +244,7 @@ void Engine::register_gpu_options() {
                     return std::optional<std::string>{std::nullopt};
                 }));
 
-    options.add("GPUMode", Option(modeCombo, defaultMode.c_str(), [this](const Option& o) {
+    options.add("GPUMode", Option(modeCombo, "cpu", [this](const Option& o) {
                     gpuEvaluator->set_mode(parse_gpu_mode(o));
                     return std::nullopt;
                 }));

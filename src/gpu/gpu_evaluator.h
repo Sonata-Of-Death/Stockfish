@@ -149,7 +149,7 @@ class GpuEvaluator {
     GpuSharedEvalCache      sharedCache_;
 
     int                  deviceId_ = 0;
-    std::atomic<GpuMode> mode_{GpuMode::Hybrid};
+    std::atomic<GpuMode> mode_{GpuMode::Cpu};
     std::atomic<bool>    enabled_{true};
     std::atomic<int>     batchSize_{256};
     std::atomic<bool>    batchSizeAuto_{true};
