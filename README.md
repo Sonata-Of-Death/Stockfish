@@ -39,7 +39,13 @@ adds **NVIDIA CUDA GPU-accelerated NNUE evaluation** for Stockfish's
 `K32H3 + FullThreats + PP_3Wide` NNUE architecture (`L1=1024`, `L2=32`, `L3=32`,
 `192` LayerStacks) with **bit-exact parity (`0` error vs CPU)**, specialized for
 **high-throughput multi-game bulk analysis (`batch_analyze`)** with **automatic
-CPU fallback** when no `sm_61+` CUDA device is available.
+CPU fallback** when no CUDA device/driver is available, `CUDA_VISIBLE_DEVICES=-1`
+is set, the GPU is older than `sm_61`, or the binary lacks a kernel image for
+the detected GPU (verified with an `sm_89`-only build on RTX 5050; actual
+NVIDIA GPUs older than RTX 50-series remain untested). GPU acceleration on
+NVIDIA GPUs older than RTX 50-series requires building from source with
+`-DCMAKE_CUDA_ARCHITECTURES=<arch>` (GTX 10 `sm_61` requires CUDA Toolkit 12.x,
+as CUDA 13.x dropped `sm_61`/`sm_70`, and is untested).
 
 Stockfish **does not include a graphical user interface** (GUI) that is required
 to display a chessboard and to make it easy to input moves. These GUIs are
@@ -89,10 +95,15 @@ quantized integer NNUE arithmetic in CUDA C++ without host SIMD dependencies:
     ring-buffer slots (`cudaHostAllocMapped`) while a search is active,
     disarming automatically when idle so idle Stockfish consumes 0% GPU.
   * **Automatic CPU Fallback**: gracefully handles missing CUDA drivers,
-    `CUDA_VISIBLE_DEVICES=-1`, and GPUs older than `sm_61` (required for
-    `__dp4a`), clearing `cudaGetLastError()`, switching `UseGPU=false` /
-    `GPUMode=cpu`, and falling back to 16-thread CPU in `eval`, `go`, `bench`,
-    and `batch_analyze`.
+    `CUDA_VISIBLE_DEVICES=-1`, GPUs older than `sm_61` (required for `__dp4a`),
+    and missing kernel images (caught during `init()` via `cudaFuncGetAttributes`
+    before allocating device resources; verified using an `sm_89`-only
+    build without PTX on RTX 5050), clearing `cudaGetLastError()`, switching
+    `UseGPU=false` / `GPUMode=cpu`, and falling back to CPU in `eval`, `go`,
+    `bench`, and `batch_analyze` (`gpubench` skips). GPU acceleration on
+    NVIDIA GPUs older than RTX 50-series requires building from source with
+    `-DCMAKE_CUDA_ARCHITECTURES=<arch>` (GTX 10 `sm_61` requires CUDA Toolkit
+    12.x and is untested; older physical GPUs have not been tested).
 
 ## Files
 
@@ -109,7 +120,9 @@ This distribution of Stockfish consists of the following files:
     Makefile that can be used to compile Stockfish on Unix-like systems.
 
   * a file with the .nnue extension, storing the neural network for the NNUE
-    evaluation. Binary distributions will have this file embedded.
+    evaluation. Pre-built `v0.1` and `v0.2` Windows binaries require external
+    `nn-6abd563d6cfa.nnue` (`132 MiB`) in the same folder; CMake MSVC builds on
+    `master` embed it automatically via `STOCKFISH_EMBED_NNUE=ON`.
 
 ## Contributing
 
@@ -143,7 +156,9 @@ about the codebase and how to improve it.
 
 CMake 3.24+ and CUDA Toolkit (12.x / 13.x with `nvcc`) are required for GPU builds.
 Set `-DCMAKE_CUDA_ARCHITECTURES` to match your GPU compute capability (defaults to
-`120` for NVIDIA Blackwell / RTX 50-series; use e.g. `86` for Ampere or `89` for Ada):
+`120` for NVIDIA Blackwell / RTX 50-series; use e.g. `86` for Ampere or `89` for Ada).
+CUDA Toolkit 13.x supports `sm_75+` (Turing and newer) and dropped `sm_61`/`sm_70`,
+so building for GTX 10 (`sm_61`) requires CUDA Toolkit 12.x (untested):
 
 **Windows (Visual Studio 2022 BuildTools + Ninja + CUDA):**
 
@@ -167,8 +182,9 @@ cmake --build build-cpu --parallel
 
 ### Downloading the Default NNUE Network
 
-Place `nn-6abd563d6cfa.nnue` (exact size `138,360,528` bytes) alongside the
-binary (for example in `build/nn-6abd563d6cfa.nnue`):
+Place `nn-6abd563d6cfa.nnue` (`132 MiB`, exact size `138,360,528` bytes,
+SHA-256 `6abd563d6cfaffd0d648c21bfd0417a90984907ea824c45cf21da6d211a708df`)
+alongside the binary (for example in `build/nn-6abd563d6cfa.nnue`):
 
 ```bash
 curl -L -o build/nn-6abd563d6cfa.nnue https://data.stockfishchess.org/nn/nn-6abd563d6cfa.nnue
@@ -267,7 +283,7 @@ python tests/benchmark_2218_games.py --pgn-dir "<path-to-pgn-folder>"
   * **Adaptive Complexity/Batch Hybrid Routing**: Adds `GPUHybridMinDepth`,
     `GPUHybridMinChildren`, `GPUHybridRefreshToGPU`, and live `cpuEvals` /
     `gpuEvals` / `gpuRefreshEvals` / `cacheHitRate%` telemetry (replacing Dual-Net
-    routing because Stockfish 2026 ships a single unified 131 MiB network
+    routing because Stockfish 2026 ships a single unified 132 MiB network
     `nn-6abd563d6cfa.nnue` with no Small Net).
   * **INT8 Tensor Core (WMMA) MLP Path**: Implements `nvcuda::wmma` `m16n16k16`
     (`signed char -> int32_t`, lossless for `[0, 127]` transformed inputs) with
@@ -291,10 +307,10 @@ WMMA=yes, CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
 
 | GPU / Architecture | Compute / Kernels | CUDA | `ply1` Speed (`MEval/s`) | GPU vs 16T CPU | Network VRAM | Parity |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
-| RTX 5050 Laptop (v0.1 baseline) | `sm_120` (`__dp4a`) | `13.5` | `6.38` (`667.55 ms`) | `1.45x` | `131 MiB` | `0` err |
-| **RTX 5050 Laptop (v0.2 current)** | **`sm_120` (`__dp4a` + WMMA)** | **`13.5`** | **`6.90` (`616.70 ms`)** | **`1.80x`** | **`134 MiB`** | **`0` err** |
-| Hopper / Ada / Ampere / Turing | `sm_75`, `sm_86`, `sm_89`, `sm_90` (`__dp4a` + WMMA) | `12.x / 13.x` | Supported (untested) | — | `134 MiB` | Expected `0` |
-| Pascal / Volta | `sm_61`, `sm_70` (`__dp4a` only) | `12.x` | Supported (untested) | — | `131 MiB` | Expected `0` |
+| RTX 5050 Laptop (v0.1 baseline) | `sm_120` (`__dp4a`) | `13.5` | `6.38` (`667.55 ms`) | `1.45x` | `132 MiB` | `0` err |
+| **RTX 5050 Laptop (v0.2 current)** | **`sm_120` (`__dp4a` + WMMA)** | **`13.5`** | **`6.90` (`616.70 ms`)** | **`1.57x` (vs v0.1 CPU)** | **`135 MiB`** | **`0` err** |
+| Hopper / Ada / Ampere / Turing | `sm_75`, `sm_86`, `sm_89`, `sm_90` (`__dp4a` + WMMA) | `12.x / 13.x` | Build from source (untested) | — | `135 MiB` | Untested |
+| Pascal / Volta (incl. GTX 10 `sm_61`) | `sm_61`, `sm_70` (`__dp4a` only) | `12.x` req. (dropped in 13.x) | Build from source (untested) | — | `132 MiB` | Untested |
 | Older (`< sm_61`) / No GPU | Automatic CPU Fallback | None req. | CPU (`1,079.94 ms`) | `1.00x` | `0 MiB` | `0` err |
 
 ### Bit-Exact Parity vs CPU
@@ -346,9 +362,12 @@ plies (`125,812` static evals in `ply0`; `4,256,595` legal child evals in `ply1`
 Across all `2,191` games in `ply1`, GPU, CPU incremental, CPU fresh-position,
 `CUDA_VISIBLE_DEVICES=-1` fallback, and CPU-only build produced identical
 tactical counts (`57,239` blunders, `15,331` mistakes, `11,205` inaccuracies,
-`50,696,706` total CPL, `370.8665` ACPL). Compared to v0.1, double-buffered async
-transfers and auto-tuning reduced `ply0` GPU time from `32.50 ms` to `29.85 ms`
-and `ply1` GPU time from `667.55 ms` to `616.70 ms` (`+8.2%` end-to-end).
+`50,696,706` total CPL, `370.8665` ACPL). Compared to v0.1, GPU `batch_analyze`
+takes about `8%` less time: `ply0` dropped from `32.50 ms` to `29.85 ms` and
+`ply1` dropped from `667.55 ms` to `616.70 ms` (`1.57x` vs the v0.1 16-thread
+CPU baseline of `965.28 ms`). The v0.2 CPU rerun (`1,110.68 ms`) ran slower
+than the v0.1 CPU baseline (`965.28 ms`), so the
+cross-GPU table above uses the fairer `1.57x` ratio against the v0.1 CPU run.
 
 ### Visual Benchmark Charts
 
