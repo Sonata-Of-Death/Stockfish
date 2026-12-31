@@ -22,12 +22,12 @@
 #define NNUE_FEATURE_TRANSFORMER_H_INCLUDED
 
 #include <algorithm>
-#include <cassert>
-#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iosfwd>
 #include <iterator>
+#include <numeric>
+#include <vector>
 
 #include "../position.h"
 #include "../types.h"
@@ -40,47 +40,34 @@ namespace Stockfish::Eval::NNUE {
 
 // Divide a byte region of size TotalSize to chunks of size
 // BlockSize, and permute the blocks by a given order
-template<usize BlockSize, typename T, usize OrderSize>
-void permute_buffer(T* data, usize count, const std::array<usize, OrderSize>& order) {
-    const usize     totalSize        = count * sizeof(T);
+template<usize BlockSize, const auto& Order, typename T, usize N>
+void permute(std::array<T, N>& data) {
+    constexpr usize OrderSize = Order.size();
+    constexpr usize TotalSize = N * sizeof(T);
+
+    static_assert(TotalSize % (BlockSize * OrderSize) == 0,
+                  "ChunkSize * OrderSize must perfectly divide TotalSize");
+
     constexpr usize ProcessChunkSize = BlockSize * OrderSize;
-    assert(totalSize % ProcessChunkSize == 0);
 
     std::array<std::byte, ProcessChunkSize> buffer{};
-    std::byte* const                        bytes = reinterpret_cast<std::byte*>(data);
 
-    for (usize i = 0; i < totalSize; i += ProcessChunkSize)
+    std::byte* const bytes = reinterpret_cast<std::byte*>(data.data());
+
+    for (usize i = 0; i < TotalSize; i += ProcessChunkSize)
     {
         std::byte* const values = &bytes[i];
 
         for (usize j = 0; j < OrderSize; j++)
         {
             auto* const buffer_chunk = &buffer[j * BlockSize];
-            auto* const value_chunk  = &values[order[j] * BlockSize];
+            auto* const value_chunk  = &values[Order[j] * BlockSize];
 
             std::copy(value_chunk, value_chunk + BlockSize, buffer_chunk);
         }
 
         std::copy(std::begin(buffer), std::end(buffer), values);
     }
-}
-
-template<usize BlockSize, typename T, usize N, usize OrderSize>
-void permute(std::array<T, N>& data, const std::array<usize, OrderSize>& order) {
-    constexpr usize TotalSize = N * sizeof(T);
-
-    static_assert(TotalSize % (BlockSize * OrderSize) == 0,
-                  "ChunkSize * OrderSize must perfectly divide TotalSize");
-
-    permute_buffer<BlockSize>(data.data(), N, order);
-}
-
-template<usize OrderSize>
-constexpr std::array<usize, OrderSize> invert_order(const std::array<usize, OrderSize>& order) {
-    std::array<usize, OrderSize> inv{};
-    for (usize i = 0; i < OrderSize; ++i)
-        inv[order[i]] = i;
-    return inv;
 }
 
 // Input feature converter
@@ -99,13 +86,11 @@ class FeatureTransformer {
     static constexpr IndexType ThreatAndPpDimensions = ThreatInputDimensions + PairInputDimensions;
     static constexpr IndexType InputDimensions       = PsqDimensions + ThreatAndPpDimensions;
     static constexpr IndexType OutputDimensions      = HalfDimensions;
-    static constexpr IndexType ThreatWeightSize      = ThreatInputDimensions * HalfDimensions;
-    static constexpr IndexType PairWeightSize        = PairInputDimensions * HalfDimensions;
-    static constexpr IndexType ThreatAndPpWeightSize = ThreatAndPpDimensions * HalfDimensions;
+    static constexpr IndexType ThreatAndPpRows = ThreatInputDimensions + PairFeatureSet::RowCount;
 
     using BiasesArray            = std::array<BiasType, HalfDimensions>;
     using WeightArray            = std::array<WeightType, HalfDimensions * PsqDimensions>;
-    using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpWeightSize>;
+    using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpRows * HalfDimensions>;
 
     // Size of forward propagation buffer
     static constexpr usize BufferSize = OutputDimensions * sizeof(OutputType);
@@ -131,24 +116,6 @@ class FeatureTransformer {
 #endif
     }();
 
-#if defined(USE_PAIRED_WIDENING_ADD)
-    // The int8 weight rows are consumed one full vector register (sizeof(vec_t)
-    // bytes) at a time: unpack{lo,hi}_epi8 interleave the bytes of two rows and
-    // maddubs against a vector of ones sums each pair into an int16 lane. Both
-    // unpacks work within 128-bit lanes, so the int16 results of a chunk come out
-    // with its 8-byte blocks in the order {0, 2, 4, 6, ...} (lo) and {1, 3, 5, 7,
-    // ...} (hi). Storing the 8-byte blocks of every chunk in this order at load
-    // time makes the two output registers hold consecutive accumulator lanes, so
-    // the accumulator layout is unchanged.
-    static constexpr auto WideningPairOrder = []() {
-        constexpr usize              NumBlocks = sizeof(SIMD::vec_t) / 8;
-        std::array<usize, NumBlocks> order{};
-        for (usize i = 0; i < NumBlocks; ++i)
-            order[i] = i % 2 == 0 ? i / 2 : NumBlocks / 2 + i / 2;
-        return order;
-    }();
-#endif
-
     static constexpr u32 combine_hash(std::initializer_list<u32> hashes) {
         u32 hash = 0;
         for (const auto component_hash : hashes)
@@ -166,59 +133,82 @@ class FeatureTransformer {
              ^ (OutputDimensions * 2);
     }
 
-    void permute_weights() {
-        permute<16>(biases, PackusEpi16Order);
-        permute<8>(weights, PackusEpi16Order);
+    template<usize N>
+    static void arrange_biases(std::array<BiasType, N>& values) {
+        permute<16, PackusEpi16Order>(values);
+    }
 
-        permute<8>(threatAndPpWeights, PackusEpi16Order);
-
-#if defined(USE_PAIRED_WIDENING_ADD)
-        // With 128-bit vectors the order is the identity
-        if constexpr (sizeof(SIMD::vec_t) > 16)
-        {
-            permute<8>(weights, WideningPairOrder);
-            permute<8>(threatAndPpWeights, WideningPairOrder);
-        }
+    // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
+    // step, so we don't need to permute the weights at all. But maddubs wants
+    // unsigned weights: store them with an offset of 128.
+    template<typename T, usize N>
+    static void arrange_weights(std::array<T, N>& values) {
+#if !defined(USE_PAIRED_WIDENING_ADD)
+        permute<8, PackusEpi16Order>(values);
+#else
+        for (auto& value : values)
+            value ^= -128;
 #endif
     }
 
-    void export_raw_weights(BiasType*         outBiases,
-                            WeightType*       outPsqWeights,
-                            ThreatWeightType* outThreatAndPpWeights) const {
-        std::copy(biases.begin(), biases.end(), outBiases);
-        permute_buffer<16>(outBiases, biases.size(), invert_order(PackusEpi16Order));
+    // Reads the weights of one kind of features and puts every row where it belongs
+    template<typename FeatureSet>
+    static void read_rows(std::istream& stream, ThreatWeightType* rows) {
+        const auto  features = FeatureSet::features_of_rows();
+        const usize count    = features.size();
 
-        std::copy(weights.begin(), weights.end(), outPsqWeights);
-        std::copy(threatAndPpWeights.begin(), threatAndPpWeights.end(), outThreatAndPpWeights);
+        std::vector<usize> rowOf(FeatureSet::Dimensions, count);
+        for (usize row = count; row-- > 0;)
+            rowOf[features[row]] = row;
 
-#if defined(USE_PAIRED_WIDENING_ADD)
-        if constexpr (sizeof(SIMD::vec_t) > 16)
-        {
-            const auto invWidening = invert_order(WideningPairOrder);
-            permute_buffer<8>(outPsqWeights, weights.size(), invWidening);
-            permute_buffer<8>(outThreatAndPpWeights, threatAndPpWeights.size(), invWidening);
-        }
-#endif
-        const auto invPackus = invert_order(PackusEpi16Order);
-        permute_buffer<8>(outPsqWeights, weights.size(), invPackus);
-        permute_buffer<8>(outThreatAndPpWeights, threatAndPpWeights.size(), invPackus);
+        // Some features have several rows, others none
+        std::array<ThreatWeightType, HalfDimensions> unused;
+        for (const usize row : rowOf)
+            read_little_endian(stream, row < count ? &rows[row * HalfDimensions] : unused.data(),
+                               HalfDimensions);
+
+        for (usize row = 0; row < count; ++row)
+            if (rowOf[features[row]] != row)
+                std::copy_n(&rows[rowOf[features[row]] * HalfDimensions], HalfDimensions,
+                            &rows[row * HalfDimensions]);
     }
-
-    ThreatWeightType* threatWeightData() { return threatAndPpWeights.data(); }
-    ThreatWeightType* pawnPairWeightData() { return threatWeightData() + ThreatWeightSize; }
 
     // Read network parameters
     bool read_parameters(std::istream& stream) {
         read_little_endian(stream, biases.data(), HalfDimensions);
 
-        read_little_endian(stream, threatWeightData(), ThreatWeightSize);
-        read_little_endian(stream, pawnPairWeightData(), PairWeightSize);
+        read_rows<ThreatFeatureSet>(stream, threatAndPpWeights.data());
+        read_rows<PairFeatureSet>(stream, threatAndPpWeights.data()
+                                            + usize(ThreatInputDimensions) * HalfDimensions);
 
         read_little_endian(stream, weights.data(), weights.size());
 
-        permute_weights();
+        arrange_biases(biases);
+        arrange_weights(weights);
+        arrange_weights(threatAndPpWeights);
 
         return !stream.fail();
+    }
+
+    // Tells how the parameters lie in memory: what becomes of a few known values when they are
+    // loaded, and the order of the rows
+    static usize get_layout_hash() {
+        std::array<BiasType, 64>    someBiases{};
+        std::array<WeightType, 128> someWeights{};
+        std::iota(someBiases.begin(), someBiases.end(), BiasType(0));
+        std::iota(someWeights.begin(), someWeights.end(), WeightType(0));
+        arrange_biases(someBiases);
+        arrange_weights(someWeights);
+
+        usize h = get_raw_data_hash(someBiases);
+        hash_combine(h, get_raw_data_hash(someWeights));
+
+        for (const auto& features :
+             {ThreatFeatureSet::features_of_rows(), PairFeatureSet::features_of_rows()})
+            hash_combine(h, hash_bytes(reinterpret_cast<const char*>(features.data()),
+                                       features.size() * sizeof(features[0])));
+
+        return h;
     }
 
     usize get_content_hash() const {
@@ -429,11 +419,13 @@ class FeatureTransformer {
     alignas(CacheLineSize) BiasesArray biases;
     alignas(CacheLineSize) WeightArray weights;
 
-    // Threats and pawn-pair features are concatenated into one array to allow for a single index to address either.
-    // The first pawn-pair feature is at index ThreatFeatureSet::Dimensions.
+    // Rows of threats and pawn pairs are concatenated into one array to allow for a single index
+    // to address either. The first row of a pawn pair is at index ThreatFeatureSet::Dimensions.
+    // Blocks of four rows are aligned for RowLists::turn().
     static_assert(PairFeatureSet::IndexBase == ThreatFeatureSet::Dimensions);
+    static_assert(ThreatFeatureSet::Dimensions % 4 == 0);
 
-    alignas(CacheLineSize) ThreatAndPpWeightArray threatAndPpWeights;
+    alignas(4 * HalfDimensions) ThreatAndPpWeightArray threatAndPpWeights;
 };
 
 }  // namespace Stockfish::Eval::NNUE

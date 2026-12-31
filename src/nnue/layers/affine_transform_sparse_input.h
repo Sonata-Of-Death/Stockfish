@@ -85,19 +85,30 @@ class AffineTransformSparseInput {
     }
 
     static constexpr IndexType get_weight_index(IndexType i) {
-#if (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX) || (USE_NEON >= 8) \
-     || defined(USE_RVV) || (defined(USE_SSE2) && !defined(__VSX__)))
-        return get_weight_index_scrambled(i);
-#else
-        return i;
+#if !defined(USE_RVV) && (defined(USE_SSE2) || defined(USE_NEON))
+        if constexpr (ChunkSize == 1)
+            return i;
 #endif
+        return get_weight_index_scrambled(i);
+    }
+
+    // Tells in which order the weights lie in memory
+    static usize get_layout_hash() {
+        usize h = 0;
+        for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
+            hash_combine(h, get_weight_index(i));
+        return h;
     }
 
     // Read network parameters
     bool read_parameters(std::istream& stream) {
         read_little_endian<BiasType>(stream, biases, OutputDimensions);
+
+        // Read in bulk, as reading one weight at a time is slow
+        WeightType buffer[OutputDimensions * PaddedInputDimensions];
+        read_little_endian<WeightType>(stream, buffer, OutputDimensions * PaddedInputDimensions);
         for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
-            weights[get_weight_index(i)] = read_little_endian<WeightType>(stream);
+            weights[get_weight_index(i)] = buffer[i];
 
         return !stream.fail();
     }
@@ -265,7 +276,11 @@ class AffineTransformSparseInput {
             #endif
         #endif
 
-        #ifdef FIX_GCC15_MISOPTIMIZATION
+        // GCC also folds the AVX2 block offsets into the per-bit index,
+        // costing two extra adds for every nonzero input chunk.
+        #if defined(FIX_GCC15_MISOPTIMIZATION) \
+          || (defined(USE_AVX2) && !defined(USE_AVXVNNI) && defined(__GNUC__) \
+              && !defined(__clang__))
             asm("" : "+r"(base_addr), "+r"(weights_base));  // opt barrier
         #endif
 
@@ -462,7 +477,7 @@ class AffineTransformSparseInput {
 
     #undef RVV_SPARSE_PROPAGATE
 #else
-        // Use dense implementation for the other architectures.
+        // Use the fallback implementation for the other architectures.
         affine_transform_non_ssse3<InputDimensions, PaddedInputDimensions, OutputDimensions>(
           output, weights, biases, input);
 #endif

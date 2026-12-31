@@ -23,7 +23,6 @@
 #include <iostream>
 #include <memory>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <filesystem>
 
@@ -42,7 +41,9 @@ namespace Stockfish::Eval::NNUE {
 
 class AccumulatorStack;
 struct AccumulatorCaches;
+#ifdef USE_CUDA
 struct RawNetworkWeights;
+#endif
 
 // The network must be a trivial type, i.e. the memory must be in-line.
 // This is required to allow sharing the network via shared memory, as
@@ -59,17 +60,32 @@ class Network {
 
     static void export_embedded(const std::optional<std::filesystem::path>& filename);
 
+    // Whether the default network is embedded in the executable
+    static constexpr bool has_embedded() noexcept {
+#if defined(UNIVERSAL_BINARY) || (!defined(_MSC_VER) && !defined(NNUE_EMBEDDING_OFF)) \
+  || (defined(_MSC_VER) && defined(STOCKFISH_MSVC_EMBED_NNUE))
+        return true;
+#else
+        return false;
+#endif
+    }
+
     void load(const std::filesystem::path& rootDirectory,
               std::filesystem::path        evalfilePath,
               EvalFile&                    evalFile);
 
     usize get_content_hash() const;
 
+    // Differs between builds that store the same parameters differently
+    static usize get_layout_hash();
+
     Value evaluate(const Position&    pos,
                    AccumulatorStack&  accumulatorStack,
                    AccumulatorCaches& cache) const;
 
+#ifdef USE_CUDA
     bool export_raw_weights(RawNetworkWeights& out) const;
+#endif
 
     int layer_stack_bucket(const Position& pos) const;
 
@@ -86,13 +102,11 @@ class Network {
     void load_internal(EvalFile&);
 
    private:
-    void initialize();
+    bool load(std::istream&);
 
-    std::optional<std::string> load(std::istream&);
+    bool read_header(std::istream&, u32*) const;
 
-    bool read_header(std::istream&, u32*, std::string*) const;
-
-    bool read_parameters(std::istream&, std::string&);
+    bool read_parameters(std::istream&);
 
     int layer_stack(const Position& pos) const;
 
