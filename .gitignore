@@ -1,6 +1,8 @@
 # Files from build
 build/
 build-cpu/
+build-cuda/
+build-sm89/
 **/*.o
 **/*.obj
 **/*.pdb
