@@ -42,12 +42,15 @@ adds **NVIDIA CUDA GPU-accelerated NNUE evaluation** for Stockfish's
 CPU fallback** when no CUDA device/driver is available, `CUDA_VISIBLE_DEVICES=-1`
 is set, the GPU is older than `sm_61`, or the binary lacks a kernel image for
 the detected GPU (verified with an `sm_89`-only build on RTX 5050; actual
-NVIDIA GPUs older than RTX 50-series remain untested). Release `v0.3` ships as a
-**single self-contained Windows executable** with `nn-6abd563d6cfa.nnue` embedded,
+NVIDIA GPUs older than RTX 50-series remain untested). Release `v0.4` ships as a
+**single self-contained Windows executable** with `nn-36f9fbc7c134.nnue` embedded,
 static CUDA and MSVC runtimes (depending only on `KERNEL32.dll` and
 `SHELL32.dll`), and precompiled kernels for `sm_75`, `sm_86`, `sm_89`, and
 `sm_120` (`sm_75`/`sm_86`/`sm_89` are included but untested on hardware; `sm_120`
-is tested). GPU acceleration on GPUs older than `sm_75` (such as GTX 10 `sm_61`)
+is tested). Because `v0.4` updates the default network from `nn-6abd563d6cfa.nnue`
+to `nn-36f9fbc7c134.nnue` (upstream Stockfish `58bd5c3e`), evaluations, search
+node counts, and `batch_analyze` counts/checksums differ from `v0.3` while CPU
+and GPU remain bit-exact (`0` error). GPU acceleration on GPUs older than `sm_75` (such as GTX 10 `sm_61`)
 requires building from source with `-DCMAKE_CUDA_ARCHITECTURES=<arch>` and CUDA
 Toolkit 12.x, as CUDA 13.x dropped `sm_61`/`sm_70`, and is untested.
 
@@ -65,10 +68,14 @@ The CUDA backend (`src/gpu/` and `src/nnue/nnue_raw_weights.h`) mirrors Stockfis
 quantized integer NNUE arithmetic in CUDA C++ without host SIMD dependencies:
 
   * **Unpermuted Weight Upload**: `Eval::NNUE::Network::export_raw_weights`
-    reverses host SIMD weight/bias permutations (`WideningPairOrder` and
-    `PackusEpi16Order`) during upload to VRAM (`138,359,664` bytes for
-    `nn-6abd563d6cfa.nnue`) while keeping `Eval::NNUE::Network` trivially copyable
-    for NUMA shared memory.
+    maps upstream's reordered threat/pawn-pair weight rows back into the logical
+    64,368-row CUDA layout (zero-filling unreferenced features), reverses host
+    SIMD bias permutation (`PackusEpi16Order`) and `USE_PAIRED_WIDENING_ADD`
+    weight offset (`XOR -128`), and uploads to VRAM (`141,374,320` bytes /
+    `134 MiB` for `nn-36f9fbc7c134.nnue`) while keeping `Eval::NNUE::Network`
+    trivially copyable for NUMA shared memory. Feature indexing helpers live in
+    `src/gpu/gpu_feature_index.{h,cpp}` so upstream `src/nnue/features/*` stays
+    unmodified.
   * **Warp-Per-Position `__dp4a` INT8 MLP (`nnue_mlp_warp_kernel`)**: 32-lane
     warp propagation across `fc_0`, `fc_1`, and `fc_2` using warp-uniform sparse
     input skipping, `__dp4a` INT8 dot products, `SqrClippedReLU` / `ClippedReLU`,
@@ -126,7 +133,8 @@ This distribution of Stockfish consists of the following files:
   * a file with the .nnue extension, storing the neural network for the NNUE
     evaluation. Pre-built `v0.1` and `v0.2` Windows binaries require external
     `nn-6abd563d6cfa.nnue` (`132 MiB`) in the same folder. Starting with `v0.3`,
-    Windows MSVC CMake builds embed `nn-6abd563d6cfa.nnue` automatically via
+    Windows MSVC CMake builds embed the default network (`nn-36f9fbc7c134.nnue`
+    in `v0.4`, extracted dynamically from `src/evaluate.h`) automatically via
     `STOCKFISH_EMBED_NNUE=ON` as a single self-contained executable (no separate
     network download required).
 
@@ -174,9 +182,10 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 
 Both the CUDA runtime (`CUDA::cudart_static`) and MSVC CRT (`MultiThreaded` /
 `/MT`) are statically linked so the resulting Windows executable depends only on
-`KERNEL32.dll` and `SHELL32.dll`. When `nn-6abd563d6cfa.nnue` is present in
-`src/` or `build/`, `STOCKFISH_EMBED_NNUE=ON` embeds it as Win32 `RCDATA`
-resource ID `101`.
+`KERNEL32.dll` and `SHELL32.dll`. When the default `.nnue` network matching
+`EvalFileDefaultName` in `src/evaluate.h` (`nn-36f9fbc7c134.nnue`) is present in
+`src/` or the build directory, `STOCKFISH_EMBED_NNUE=ON` embeds it as Win32
+`RCDATA` resource ID `101`.
 
 **Linux (GCC/Clang + Ninja/Make + CUDA):**
 
@@ -194,12 +203,12 @@ cmake --build build-cpu --parallel
 
 ### Downloading the Default NNUE Network
 
-Place `nn-6abd563d6cfa.nnue` (`132 MiB`, exact size `138,360,528` bytes,
-SHA-256 `6abd563d6cfaffd0d648c21bfd0417a90984907ea824c45cf21da6d211a708df`)
-alongside the binary (for example in `build/nn-6abd563d6cfa.nnue`):
+Place `nn-36f9fbc7c134.nnue` (`132 MiB`, exact size `138,360,528` bytes,
+SHA-256 `36f9fbc7c134e5ab557ab187d80c688d64079380a2994bc875cd9733206df261`)
+alongside the binary (for example in `src/nn-36f9fbc7c134.nnue` for embedding):
 
 ```bash
-curl -L -o build/nn-6abd563d6cfa.nnue https://data.stockfishchess.org/nn/nn-6abd563d6cfa.nnue
+curl -L -o src/nn-36f9fbc7c134.nnue https://data.stockfishchess.org/nn/nn-36f9fbc7c134.nnue
 ```
 
 ### Makefile (Unix-like Systems)
@@ -284,6 +293,36 @@ verifies No-GPU fallback, and generates PNG charts + report):
 python tests/benchmark_2218_games.py --pgn-dir "<path-to-pgn-folder>"
 ```
 
+## v0.4 Release Highlights
+
+  * **Upstream Stockfish Sync (`58bd5c3e`)**: Merges upstream Stockfish through
+    commit `58bd5c3e` including the new default network `nn-36f9fbc7c134.nnue`
+    (`138,360,528` bytes, SHA-256
+    `36f9fbc7c134e5ab557ab187d80c688d64079380a2994bc875cd9733206df261`),
+    reordered CPU threat/pawn-pair weights, `AccumulatorState::computedKey`,
+    and upstream search/engine updates. Because the network changed, evaluations,
+    `bench` node counts (`2,753,196` at `bench 16 1 13`), and `batch_analyze`
+    tactical counts/checksums differ from `v0.3` while CPU and GPU remain
+    bit-exact (`0` error).
+  * **Logical-Layout Export & Isolated GPU Helpers**: Exports reordered weight
+    rows back into the logical 64,368-row CUDA layout (zero-filling unreferenced
+    features) with zero CUDA kernel changes, and keeps indexing helpers inside
+    `src/gpu/gpu_feature_index.{h,cpp}` so `src/nnue/features/*` stays identical
+    to upstream.
+  * **Host-Side Weight Export Test**: Adds `tests/test_weight_export.cpp`
+    (enabled via `STOCKFISH_BUILD_TESTS=ON`, zero CUDA dependency) verifying
+    synthetic unique-row round-trips, real `.nnue` row-by-row export, and GPU
+    threat/pair indexing helpers against `features_of_rows()`.
+  * **Single-File Standalone Windows Executable**: Embeds
+    `nn-36f9fbc7c134.nnue` as Win32 `RCDATA` resource ID `101` with static CUDA
+    and MSVC runtimes (`KERNEL32.dll` and `SHELL32.dll` only) and `sm_75`,
+    `sm_86`, `sm_89`, and `sm_120` cubins + PTX (`134.18 MiB`, `140,701,184`
+    bytes, SHA-256
+    `3fd8818063c2f0fa222164f58ec1b0fe7279d934e7e029f3d0e7e833fe4c1d6a`). Only
+    `sm_120` (RTX 5050 Laptop) is tested on hardware; `sm_75`, `sm_86`, and
+    `sm_89` are included but untested on hardware.
+  * **Version String**: Reports `Stockfish CUDA v0.4` in UCI output.
+
 ## v0.3 Release Highlights
 
   * **Single-File Standalone Windows Executable**: Embeds
@@ -342,7 +381,8 @@ WMMA=yes, CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
 | RTX 5050 Laptop (v0.1 baseline) | `sm_120` (`__dp4a`) | `13.5` | `6.38` (`667.55 ms`) | `1.45x` | `132 MiB` | `0` err |
 | RTX 5050 Laptop (v0.2 ref.) | `sm_120` (`__dp4a` + WMMA) | `13.5` | `6.90` (`616.70 ms`) | `1.57x` (vs v0.1 CPU) | `135 MiB` | `0` err |
-| **RTX 5050 Laptop (v0.3 5-run median)** | **`sm_120` (`__dp4a` + WMMA)** | **`13.5`** | **`6.80` (`626.03 ms`)** | **`1.76x` (vs same-session CPU)** | **`134 MiB`** | **`0` err** |
+| RTX 5050 Laptop (v0.3 5-run median) | `sm_120` (`__dp4a` + WMMA) | `13.5` | `6.80` (`626.03 ms`) | `1.76x` (vs same-session CPU) | `134 MiB` | `0` err |
+| **RTX 5050 Laptop (v0.4 5-run median)** | **`sm_120` (`__dp4a` + WMMA)** | **`13.5`** | **`7.00` (`608.49 ms`)** | **`1.66x` (vs same-session CPU)** | **`134 MiB`** | **`0` err** |
 | Turing / Ampere / Ada (v0.3 fatbinary) | `sm_75`, `sm_86`, `sm_89` (`__dp4a` + WMMA) | `13.5` | Included (untested) | — | `134 MiB` | Untested |
 | Hopper | `sm_90` (`__dp4a` + WMMA) | `12.x / 13.x` | Build from source (untested) | — | `134 MiB` | Untested |
 | Pascal / Volta (incl. GTX 10 `sm_61`) | `sm_61`, `sm_70` (`__dp4a` only) | `12.x` req. (dropped in 13.x) | Build from source (untested) | — | `132 MiB` | Untested |
@@ -353,56 +393,64 @@ WMMA=yes, CUDA 13.5, Windows 11, Intel Core i5-13450HX, MSVC 19.44):
   * `gpubench` accuracy (`18` diverse FENs, `44` legal delta children, `288` tiled
     WMMA FENs): `mlp_max_err=0`, `wmma_max_err=0`, `full_max_err=0`,
     `delta_max_err=0`, `compact_max_err=0 (raw=0, scaled=0)`.
-  * `bench 16 1 12` node-count parity: **`1,539,078` nodes** identically across
-    all 5 CUDA `hybrid` runs (median `339,302 nps`, `4,536 ms`), all 5 CUDA
-    `cpu` runs (median `539,081 nps`, `2,855 ms`), and `CUDA_VISIBLE_DEVICES=-1`
-    fallback (`468,089 nps`, `3,288 ms`).
+  * `bench 16 1 13` node-count parity (`v0.4`): **`2,753,196` nodes**
+    identically across all 5 CUDA `hybrid` runs (median `317,188 nps`,
+    `8,680 ms`), all 5 CUDA `cpu` runs (median `508,532 nps`, `5,414 ms`), and
+    `CUDA_VISIBLE_DEVICES=-1` fallback (`525,218 nps`, `5,242 ms`).
   * `eval` parity: `0` unit diff across `startpos`, `kiwipete`, and 13 edge-case
     FENs (promotions, underpromotions, en passant, partial/no castling, king
     mirroring, endgames, `rule50=90`, dense threats, and Chess960).
 
-### Batched NNUE Kernel Throughput (`standalone_v03/stockfish.exe gpubench`, v0.3)
+### Batched NNUE Kernel Throughput (`standalone_v04/stockfish.exe gpubench`, v0.4)
 
 | Batch Size | Kernel(s) | Throughput (MEval/s) | Average Latency (us) |
 | :--- | :--- | :--- | :--- |
-| `64` | MLP / FULL / Compact | `0.46` / `0.30` / `0.42` | `138.03` / `214.73` / `150.61` |
-| `256` | MLP / FULL / Compact | `1.93` / `1.57` / `1.67` | `132.56` / `162.66` / `153.31` |
-| `1024` | MLP / FULL / Compact | `3.58` / `2.04` / `3.32` | `286.01` / `501.04` / `308.32` |
-| `4096` | MLP / FULL / Compact | `4.84` / `3.50` / `5.18` | `847.05` / `1169.66` / `790.19` |
-| `4096` | INT8 WMMA (`m16n16k16`) | `5.05` | `810.38` |
-| `8192` | Compact (auto-tuned default) | **`6.25`** | **`1310.35`** |
-| `256` | Parent-Delta | `0.97` | `264.39` |
+| `64` | MLP / FULL / Compact | `0.66` / `0.58` / `0.82` | `96.75` / `111.05` / `78.03` |
+| `256` | MLP / FULL / Compact | `1.40` / `1.22` / `2.46` | `182.68` / `210.27` / `103.95` |
+| `1024` | MLP / FULL / Compact | `3.15` / `2.24` / `4.02` | `325.11` / `457.69` / `254.95` |
+| `4096` | MLP / FULL / Compact | `5.28` / `3.39` / `5.93` | `775.99` / `1209.13` / `690.91` |
+| `4096` | INT8 WMMA (`m16n16k16`) | `3.45` | `1188.24` |
+| `8192` | Compact (auto-tuned default) | **`5.93`** | **`1380.82`** |
+| `256` | Parent-Delta | `1.20` | `214.04` |
 
-### All-2,191-Game Bulk Analysis (`batch_analyze` on 2,218 PGN Files, v0.3 Same-Session 5-Run Medians)
+Note: In forward/reverse alternating `gpubench` runs comparing `v0.3` and
+`v0.4`, `v0.4` with `nn-36f9fbc7c134.nnue` showed a bimodal `Compact-8192`
+distribution (`4.68..5.02 MEval/s` on 10/16 runs vs `6.20..6.76 MEval/s` on
+6/16 runs, with identical `cuobjdump` kernel register/shared-memory usage and
+no thermal throttling at `48..53 C`). When both binaries loaded `v0.3`'s
+`nn-6abd563d6cfa.nnue`, `v0.4` ran cleanly at `6.03..6.49 MEval/s` (slightly
+ahead of `v0.3`'s `5.66..6.22 MEval/s`). The root cause of the bimodal
+`gpubench` dip on `v0.4` + `nn-36f9fbc7c134.nnue` is unknown; end-to-end
+`batch_analyze ply1 gpu` remained steady (`603.44..617.18 ms`, median
+`608.49 ms` / `7.00 MEval/s`).
+
+### All-2,191-Game Bulk Analysis (`batch_analyze` on 2,218 PGN Files, v0.4 Same-Session 5-Run Medians)
 
 The benchmark script evaluates **`2,191` valid Standard chess games** (`27` files
 filtered out: `23` non-Standard variants and `4` files with zero moves), covering
 `136,698` total plies (`125,812` static evals in `ply0`; `4,256,595` legal child
-evals in `ply1`). All v0.3 CPU and GPU runs executed in the same session, 5
+evals in `ply1`). All v0.4 CPU and GPU runs executed in the same session, 5
 alternating paired runs each, from the standalone `stockfish.exe` with no
 external `.nnue` file:
 
 | Level & Configuration | Median / Elapsed | Range (5 Runs) | Throughput | Speedup (GPU vs Config) | Checksum |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `ply0` — RTX 5050 GPU (`16T`, `auto`, v0.3 median) | **`31.78 ms`** | `28.90–44.44 ms` | `3.96 MEval/s` | `1.00x` | `0x86ac533cf15f6be9` |
-| `ply0` — 16T CPU Incremental (v0.3 median) | `72.23 ms` | `63.43–74.33 ms` | `1.74 MEval/s` | **`2.27x`** | `0x86ac533cf15f6be9` |
-| `ply0` — 1T CPU Incremental (v0.1 ref.) | `464.24 ms` | — | `0.27 MEval/s` | `14.61x` | `0x86ac533cf15f6be9` |
-| `ply0` — 16T CPU Fresh-Position (v0.1 ref.) | `13,255.51 ms` | — | `0.0095 MEval/s` | `417.10x` | `0x86ac533cf15f6be9` |
-| `ply1` — RTX 5050 GPU (`16T`, `auto`, v0.3 median) | **`626.03 ms`** | `617.69–635.15 ms` | `6.80 MEval/s` | `1.00x` | `0x00ec386360117f09` |
-| `ply1` — 16T CPU Incremental (v0.3 median) | `1,104.79 ms` | `1,100.55–1,154.55 ms` | `3.85 MEval/s` | **`1.76x`** | `0x00ec386360117f09` |
-| `ply1` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, single check) | `1,694.89 ms` | — | `2.51 MEval/s` | `2.71x` | `0x00ec386360117f09` |
-| `ply1` — Official SF19 (`100g` via 16 UCI pipes, `depth 1`, v0.2 ref.) | `1,627.94 ms` (`~35.67 s` extrap.) | — | — | `~57.0x` | (`nn-1a298aa575a0`) |
-| `ply1` — 16T CPU Fresh-Position (v0.1 ref.) | `402,746.39 ms` | — | `0.0106 MEval/s` | `643.33x` | `0x00ec386360117f09` |
+| `ply0` — RTX 5050 GPU (`16T`, `auto`, v0.4 median) | **`30.52 ms`** | `27.87–32.45 ms` | `4.12 MEval/s` | `1.00x` | `0x735b44a6bb9c0a05` |
+| `ply0` — 16T CPU Incremental (v0.4 median) | `71.38 ms` | `62.65–103.19 ms` | `1.76 MEval/s` | **`2.34x`** | `0x735b44a6bb9c0a05` |
+| `ply0` — RTX 5050 GPU (`16T`, `auto`, v0.3 ref.) | `31.78 ms` | `28.90–44.44 ms` | `3.96 MEval/s` | — | `0x86ac533cf15f6be9` |
+| `ply0` — 16T CPU Incremental (v0.3 ref.) | `72.23 ms` | `63.43–74.33 ms` | `1.74 MEval/s` | — | `0x86ac533cf15f6be9` |
+| `ply1` — RTX 5050 GPU (`16T`, `auto`, v0.4 median) | **`608.49 ms`** | `603.44–617.18 ms` | `7.00 MEval/s` | `1.00x` | `0x3f13c2fa219487e0` |
+| `ply1` — 16T CPU Incremental (v0.4 median) | `1,009.35 ms` | `993.19–1,018.98 ms` | `4.22 MEval/s` | **`1.66x`** | `0x3f13c2fa219487e0` |
+| `ply1` — No-GPU Fallback (`CUDA_VISIBLE_DEVICES=-1`, single check) | `1,000.64 ms` | — | `4.25 MEval/s` | `1.64x` | `0x3f13c2fa219487e0` |
+| `ply1` — RTX 5050 GPU (`16T`, `auto`, v0.3 ref.) | `626.03 ms` | `617.69–635.15 ms` | `6.80 MEval/s` | — | `0x00ec386360117f09` |
+| `ply1` — 16T CPU Incremental (v0.3 ref.) | `1,104.79 ms` | `1,100.55–1,154.55 ms` | `3.85 MEval/s` | — | `0x00ec386360117f09` |
 
-Across all `2,191` games in `ply1`, GPU, CPU incremental, and
-`CUDA_VISIBLE_DEVICES=-1` fallback produced identical tactical counts (`57,239`
-blunders, `15,331` mistakes, `11,205` inaccuracies, `50,696,706` total CPL,
-`370.8665` ACPL). On `bench 16 1 12` (5 alternating paired runs, `1,539,078`
-nodes exact), `GPUMode=hybrid` median was `4,536 ms` (`339,302 nps`) vs
-`GPUMode=cpu` median `2,855 ms` (`539,081 nps`, `0.63x`). In a 5-pair
-fresh-process alternating `ply1` check (fixed batch `8192`) against `v0.2`,
-`v0.3` matched `v0.2` (`626.11 ms` vs `629.22 ms` median; process wall median
-`1,421 ms` vs `1,471 ms`).
+Across all `2,191` games in `ply1` (`nn-36f9fbc7c134.nnue`), GPU, CPU incremental,
+and `CUDA_VISIBLE_DEVICES=-1` fallback produced identical tactical counts
+(`55,767` blunders, `14,583` mistakes, `10,733` inaccuracies, `49,257,427` total
+CPL, `360.34` ACPL). On `bench 16 1 13` (5 alternating paired runs,
+`2,753,196` nodes exact), `GPUMode=hybrid` median was `8,680 ms` (`317,188 nps`)
+vs `GPUMode=cpu` median `5,414 ms` (`508,532 nps`, `0.62x`).
 
 ### Visual Benchmark Charts
 
