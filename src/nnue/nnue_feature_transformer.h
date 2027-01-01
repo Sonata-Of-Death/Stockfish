@@ -22,6 +22,8 @@
 #define NNUE_FEATURE_TRANSFORMER_H_INCLUDED
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iosfwd>
@@ -68,6 +70,39 @@ void permute(std::array<T, N>& data) {
 
         std::copy(std::begin(buffer), std::end(buffer), values);
     }
+}
+
+template<usize BlockSize, typename T, usize OrderSize>
+void permute_buffer(T* data, usize count, const std::array<usize, OrderSize>& order) {
+    const usize     totalSize        = count * sizeof(T);
+    constexpr usize ProcessChunkSize = BlockSize * OrderSize;
+    assert(totalSize % ProcessChunkSize == 0);
+
+    std::array<std::byte, ProcessChunkSize> buffer{};
+    std::byte* const                        bytes = reinterpret_cast<std::byte*>(data);
+
+    for (usize i = 0; i < totalSize; i += ProcessChunkSize)
+    {
+        std::byte* const values = &bytes[i];
+
+        for (usize j = 0; j < OrderSize; j++)
+        {
+            auto* const buffer_chunk = &buffer[j * BlockSize];
+            auto* const value_chunk  = &values[order[j] * BlockSize];
+
+            std::copy(value_chunk, value_chunk + BlockSize, buffer_chunk);
+        }
+
+        std::copy(std::begin(buffer), std::end(buffer), values);
+    }
+}
+
+template<usize OrderSize>
+constexpr std::array<usize, OrderSize> invert_order(const std::array<usize, OrderSize>& order) {
+    std::array<usize, OrderSize> inv{};
+    for (usize i = 0; i < OrderSize; ++i)
+        inv[order[i]] = i;
+    return inv;
 }
 
 // Input feature converter
@@ -149,6 +184,54 @@ class FeatureTransformer {
         for (auto& value : values)
             value ^= -128;
 #endif
+    }
+
+    template<typename T>
+    static void unarrange_weights_buffer(T* data, usize count) {
+#if !defined(USE_PAIRED_WIDENING_ADD)
+        permute_buffer<8>(data, count, invert_order(PackusEpi16Order));
+#else
+        for (usize i = 0; i < count; ++i)
+            data[i] ^= -128;
+#endif
+    }
+
+    // Export reordered rows of one feature set back into logical feature-index order.
+    // Features without an active row in features_of_rows() remain zero-filled.
+    template<typename FeatureSet>
+    static void export_rows(const ThreatWeightType* srcRows, ThreatWeightType* dstFeatures) {
+        std::fill_n(dstFeatures, usize(FeatureSet::Dimensions) * HalfDimensions,
+                    ThreatWeightType(0));
+
+        const auto      features = FeatureSet::features_of_rows();
+        std::vector<u8> exported(FeatureSet::Dimensions, 0);
+
+        for (usize row = 0; row < features.size(); ++row)
+        {
+            const usize f = features[row];
+            assert(f < FeatureSet::Dimensions);
+            if (exported[f])
+                continue;
+            exported[f]           = 1;
+            ThreatWeightType* dst = &dstFeatures[f * HalfDimensions];
+            std::copy_n(&srcRows[row * HalfDimensions], HalfDimensions, dst);
+            unarrange_weights_buffer(dst, HalfDimensions);
+        }
+    }
+
+    void export_raw_weights(BiasType*         outBiases,
+                            WeightType*       outPsqWeights,
+                            ThreatWeightType* outThreatAndPpWeights) const {
+        std::copy(biases.begin(), biases.end(), outBiases);
+        permute_buffer<16>(outBiases, biases.size(), invert_order(PackusEpi16Order));
+
+        std::copy(weights.begin(), weights.end(), outPsqWeights);
+        unarrange_weights_buffer(outPsqWeights, weights.size());
+
+        export_rows<ThreatFeatureSet>(threatAndPpWeights.data(), outThreatAndPpWeights);
+        export_rows<PairFeatureSet>(
+          threatAndPpWeights.data() + usize(ThreatInputDimensions) * HalfDimensions,
+          outThreatAndPpWeights + usize(ThreatInputDimensions) * HalfDimensions);
     }
 
     // Reads the weights of one kind of features and puts every row where it belongs

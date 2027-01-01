@@ -41,9 +41,7 @@ namespace Stockfish::Eval::NNUE {
 
 class AccumulatorStack;
 struct AccumulatorCaches;
-#ifdef USE_CUDA
 struct RawNetworkWeights;
-#endif
 
 // The network must be a trivial type, i.e. the memory must be in-line.
 // This is required to allow sharing the network via shared memory, as
@@ -83,9 +81,7 @@ class Network {
                    AccumulatorStack&  accumulatorStack,
                    AccumulatorCaches& cache) const;
 
-#ifdef USE_CUDA
     bool export_raw_weights(RawNetworkWeights& out) const;
-#endif
 
     int layer_stack_bucket(const Position& pos) const;
 

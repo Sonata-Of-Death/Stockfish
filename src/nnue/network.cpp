@@ -18,17 +18,13 @@
 
 #include "network.h"
 
-#ifdef USE_CUDA
-    #include <algorithm>
-    #include <array>
-#endif
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#ifdef USE_CUDA
-    #include <iterator>
-#endif
+#include <iterator>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -45,9 +41,7 @@
 #include "nnue_architecture.h"
 #include "nnue_common.h"
 #include "nnue_misc.h"
-#ifdef USE_CUDA
-    #include "nnue_raw_weights.h"
-#endif
+#include "nnue_raw_weights.h"
 #include "nnz_helper.h"
 
 // Macro to embed the default efficiently updatable neural network (NNUE) file
@@ -193,7 +187,6 @@ int Network::layer_stack(const Position& pos) const {
 
 int Network::layer_stack_bucket(const Position& pos) const { return layer_stack(pos); }
 
-#ifdef USE_CUDA
 bool Network::export_raw_weights(RawNetworkWeights& out) const {
     if (!initialized || storedLayerStacks == 0 || storedLayerStacks > LayerStacks)
         return false;
@@ -220,7 +213,6 @@ bool Network::export_raw_weights(RawNetworkWeights& out) const {
 
     return true;
 }
-#endif
 
 Value Network::evaluate(const Position&    pos,
                         AccumulatorStack&  accumulatorStack,
