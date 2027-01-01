@@ -2042,7 +2042,7 @@ void Search::Worker::prefetch_siblings_gpu(Position& pos) {
     const int     minPrefetchChildren = gpuEvaluator->hybrid_min_children();
 
     const auto& latestAcc = accumulatorStack.latest();
-    if (!latestAcc.computed[WHITE] || !latestAcc.computed[BLACK])
+    if (!latestAcc.computed(WHITE) || !latestAcc.computed(BLACK))
         return;
 
     const int maxBatch = std::min(MaxPrefetchChildren, gpuEvaluator->batch_size());

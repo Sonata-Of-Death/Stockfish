@@ -30,15 +30,14 @@
 #include "../bitboard.h"
 #include "../evaluate.h"
 #include "../movegen.h"
-#include "../nnue/features/full_threats.h"
 #include "../nnue/features/k32h3.h"
-#include "../nnue/features/pp_3wide.h"
 #include "../nnue/network.h"
 #include "../nnue/nnue_accumulator.h"
 #include "../nnue/nnue_feature_transformer.h"
 #include "../nnue/nnue_raw_weights.h"
 #include "../position.h"
 #include "../ucioption.h"
+#include "gpu_feature_index.h"
 
 namespace Stockfish::GPU {
 
@@ -447,9 +446,9 @@ bool GpuEvaluator::extract_full_request(const Position&            pos,
         }
         out.psqCount[p] = psqCnt;
 
-        NN::ThreatFeatureSet::IndexList activeThr;
-        NN::ThreatFeatureSet::append_active_indices(c, pos, activeThr);
-        NN::PairFeatureSet::append_active_indices(c, pos, activeThr);
+        ThreatIndexList activeThr;
+        append_active_threat_indices(c, pos, activeThr);
+        append_active_pair_indices(c, pos, activeThr);
         if (activeThr.size() > MAX_THREAT_PP_ACTIVE)
             return false;
 
@@ -482,14 +481,12 @@ bool GpuEvaluator::extract_delta_child(const Position&            childPos,
         const Square ksq      = childPos.square<KING>(persp);
         const int    psqBlock = blockAfter[c];
 
-        NN::PSQFeatureSet::IndexList    psqRem, psqAdd;
-        NN::ThreatFeatureSet::IndexList thrRem, thrAdd;
+        PsqIndexList    psqRem, psqAdd;
+        ThreatIndexList thrRem, thrAdd;
 
-        NN::PSQFeatureSet::append_changed_indices(persp, ksq, dirties.dirtyPiece, psqRem, psqAdd);
-        NN::ThreatFeatureSet::append_changed_indices(persp, ksq, dirties.dirtyThreats, thrRem,
-                                                     thrAdd);
-        NN::PairFeatureSet::append_changed_indices(persp, ksq, dirties.dirtyPawnPairs, thrRem,
-                                                   thrAdd);
+        append_changed_psq_indices(persp, ksq, dirties.dirtyPiece, psqRem, psqAdd);
+        append_changed_threat_indices(persp, ksq, dirties.dirtyThreats, thrRem, thrAdd);
+        append_changed_pair_indices(persp, ksq, dirties.dirtyPawnPairs, thrRem, thrAdd);
 
         if (psqRem.size() > MAX_DELTA_PSQ || psqAdd.size() > MAX_DELTA_PSQ
             || thrRem.size() > MAX_DELTA_THREAT || thrAdd.size() > MAX_DELTA_THREAT)

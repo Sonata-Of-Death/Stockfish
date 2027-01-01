@@ -18,7 +18,7 @@
 
 #include "cuda_nnue.h"
 
-#include "../nnue/features/full_threats.h"
+#include "gpu_feature_index.h"
 
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
@@ -1395,7 +1395,7 @@ bool CudaNnueBackend::init(int deviceId, std::string& errorOut) {
 
         u32 hLut1[PIECE_NB][PIECE_NB][2]{};
         u16 hLut2[PIECE_TYPE_NB][SQUARE_NB][SQUARE_NB]{};
-        Eval::NNUE::Features::FullThreats::copy_luts(hLut1, hLut2);
+        copy_threat_luts(hLut1, hLut2);
 
         const std::size_t lut1Count = sizeof(hLut1) / sizeof(uint32_t);
         const std::size_t lut2Count = sizeof(hLut2) / sizeof(uint16_t);

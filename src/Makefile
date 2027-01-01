@@ -93,7 +93,7 @@ HEADERS = attacks.h benchmark.h bitboard.h evaluate.h geometry.h history.h misc.
 		nnue/nnue_architecture.h nnue/nnue_common.h nnue/nnue_feature_transformer.h nnue/simd.h \
 		nnue/nnz_helper.h position.h search.h syzygy/tbprobe.h thread.h thread_native.h timeman.h \
 		tt.h tune.h types.h uci.h ucioption.h perft.h nnue/network.h engine.h score.h numa.h memory.h shm.h shm_unix.h \
-		zobrist.h gpu/cuda_common.h gpu/cuda_nnue.h gpu/gpu_batch_analyzer.h gpu/gpu_eval_cache.h gpu/gpu_evaluator.h
+		zobrist.h gpu/cuda_common.h gpu/cuda_nnue.h gpu/gpu_batch_analyzer.h gpu/gpu_eval_cache.h gpu/gpu_evaluator.h gpu/gpu_feature_index.h
 
 OBJS = $(notdir $(SRCS:.cpp=.o))
 
@@ -905,7 +905,7 @@ endif
 
 ### NVIDIA CUDA GPU support
 ifeq ($(cuda),yes)
-	SRCS += gpu/gpu_evaluator.cpp
+	SRCS += gpu/gpu_evaluator.cpp gpu/gpu_feature_index.cpp
 	OBJS += cuda_nnue.o
 	CXXFLAGS += -DUSE_CUDA
 	LDFLAGS += -lcudart
