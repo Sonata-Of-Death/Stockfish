@@ -20,7 +20,7 @@ EXPECTED_GPUMODE = (
     "option name GPUMode type combo default cpu "
     "var hybrid var persistent var batch"
 )
-EXPECTED_BENCH_NODES = 1539078
+EXPECTED_BENCH_NODES = 2753196
 NO_GPU_ENV = {"CUDA_VISIBLE_DEVICES": "-1"}
 EDGE_CASE_FENS: list[tuple[str, bool, str]] = [
     ("promo_white", False, "1k6/3P4/8/8/8/8/4p3/4K3 w - - 0 1"),
@@ -484,14 +484,14 @@ def test_fallback_batch_analyze(exe: Path) -> str:
 def test_fallback_bench(exe: Path) -> str:
     out = run_uci_batch(
         exe,
-        ["setoption name GPUMode value hybrid", "bench 16 1 12"],
+        ["setoption name GPUMode value hybrid", "bench 16 1 13"],
         timeout=240.0,
         env=NO_GPU_ENV,
     )
     nodes = parse_bench_nodes(out)
     if nodes != EXPECTED_BENCH_NODES:
         raise AssertionError(f"Fallback bench nodes {nodes} != {EXPECTED_BENCH_NODES}")
-    return f"bench 16 1 12 = {nodes} nodes (exact)"
+    return f"bench 16 1 13 = {nodes} nodes (exact)"
 
 
 def main() -> int:
