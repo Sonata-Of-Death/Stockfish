@@ -2,7 +2,7 @@ name: CUDA & CPU CI Matrix
 
 on:
   push:
-    branches: [master]
+    branches: [master, upstream-sync]
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -12,8 +12,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  NNUE_NET: nn-6abd563d6cfa.nnue
-  NNUE_URL: https://data.stockfishchess.org/nn/nn-6abd563d6cfa.nnue
+  NNUE_NET: nn-36f9fbc7c134.nnue
+  NNUE_URL: https://data.stockfishchess.org/nn/nn-36f9fbc7c134.nnue
 
 jobs:
   cpu-windows-msvc:
@@ -35,6 +35,10 @@ jobs:
       - name: Download default NNUE network
         shell: bash
         run: curl -sSL -o "build-cpu/${NNUE_NET}" "${NNUE_URL}"
+
+      - name: Run weight export and indexing test
+        shell: bash
+        run: ./build-cpu/test_weight_export.exe "build-cpu/${NNUE_NET}"
 
       - name: Run bench smoke test
         shell: bash
@@ -69,6 +73,9 @@ jobs:
           cmake -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTOCKFISH_USE_CUDA=OFF
           cmake --build build-cpu --parallel
           cp "src/${NNUE_NET}" "build-cpu/${NNUE_NET}"
+
+      - name: Run weight export and indexing test
+        run: ./build-cpu/test_weight_export "build-cpu/${NNUE_NET}"
 
       - name: Run bench smoke test
         run: ./build-cpu/stockfish bench 16 1 10
